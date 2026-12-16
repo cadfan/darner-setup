@@ -78,7 +78,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.1'
+$ScriptVersion = '1.2.2'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 
 $ManagerDir = Join-Path $env:LOCALAPPDATA 'DarnerManager'
@@ -762,10 +762,23 @@ function Invoke-DownloadGameArchives {
         }
     }
 
-    if ($urls.Count -eq 0 -and -not $NonInteractive) {
-        if ($Standalone) {
-            Write-Host '  Paste one or more archive URLs to download into your Downloads folder.' -ForegroundColor Gray
-            Write-Host '  (Press Enter on a blank line when done.)' -ForegroundColor Gray
+    if ($urls.Count -eq 0 -and -not $NonInteractive -and -not $WhatIfPreference) {
+        $shouldPrompt = $Standalone
+        if (-not $shouldPrompt -and -not $SkipExtract) {
+            # During Install: if the game isn't unpacked yet and zips aren't in Downloads, prompt to paste URLs.
+            $candidateGameDir = if (-not [string]::IsNullOrWhiteSpace($script:Config.GameDir)) { $script:Config.GameDir } else { Join-Path $DownloadsDir 'GTA6.Xbox.v1.0.2.1-CYBERLEEK' }
+            $alreadyUnpacked = (Test-GameFolder -Path $candidateGameDir).Valid
+            $hasBaseZip = Test-Path -LiteralPath (Join-Path $DownloadsDir 'GTA6.Xbox.v1.0.2.1-CYBERLEEK.zip')
+            $hasCompZip = (Test-Path -LiteralPath (Join-Path $DownloadsDir 'early_xmas - thankyoucyberleek.zip')) -or
+                          (Test-Path -LiteralPath (Join-Path $DownloadsDir 'early_xmas%20-%20thankyoucyberleek.zip'))
+            if (-not $alreadyUnpacked -and (-not $hasBaseZip -or -not $hasCompZip)) {
+                $shouldPrompt = $true
+                Write-Info "Game archives not all found in $DownloadsDir yet."
+            }
+        }
+        if ($shouldPrompt) {
+            Write-Host '  Paste the download URLs one by one to download into your Downloads folder.' -ForegroundColor Gray
+            Write-Host '  (Press Enter on a blank line when done, or to skip.)' -ForegroundColor Gray
             while ($true) {
                 $u = Read-Host '  Archive URL (or Enter to finish)'
                 if ([string]::IsNullOrWhiteSpace($u)) { break }

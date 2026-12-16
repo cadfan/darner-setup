@@ -56,10 +56,11 @@ Choose an option [1-6, Q]:
 ```
 
 1. Type **`2`** and press **Enter**.
-2. Wait while it sets everything up (the first time takes **10–15 minutes** because it installs Microsoft's tools and builds Darner).
-3. **If Windows asks "Do you want to allow this app to make changes?"**, click **Yes**.
-4. **If it updates your NVIDIA graphics driver**, your screen may flicker black for a second — that is completely normal.
-5. Once your `.zip` files are unpacked and verified, they are **deleted automatically** to save space on your SSD.
+2. **If you haven't downloaded the `.zip` files yet**, setup will ask you to paste the download links — paste each link, press **Enter**, and press **Enter** again on a blank line when done. It downloads them automatically (with a progress bar and resume support).
+3. Wait while it sets everything up (the first time takes **10–15 minutes** because it installs Microsoft's tools and builds Darner).
+4. **If Windows asks "Do you want to allow this app to make changes?"**, click **Yes**.
+5. **If it updates your NVIDIA graphics driver**, your screen may flicker black for a second — that is completely normal.
+6. Once your `.zip` files are unpacked and verified, they are **deleted automatically** to save space on your SSD.
 
 ---
 
