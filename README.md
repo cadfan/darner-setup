@@ -13,11 +13,11 @@ It automatically installs what's needed, unpacks your game files, checks for gra
 
 ---
 
-## Step 1: Open Windows PowerShell
+## Step 1: Open PowerShell (or Terminal)
 
 1. Press the **Windows key** on your keyboard (or click the Start button).
 2. Type **`PowerShell`**.
-3. Click **Windows PowerShell** (the blue icon).
+3. Click **Windows PowerShell** (it opens a dark command window — or blue on older Windows).
 
 ```text
   Start Menu -> type "PowerShell" -> click "Windows PowerShell"
@@ -27,7 +27,7 @@ It automatically installs what's needed, unpacks your game files, checks for gra
 
 ## Step 2: Copy & Paste This One Command
 
-Click the **copy** button on the box below, right-click inside the blue PowerShell window to paste it, and press **Enter**:
+Click the **copy** button on the box below, right-click inside the PowerShell window to paste it, and press **Enter**:
 
 ```powershell
 $d = "$env:LOCALAPPDATA\DarnerManager"; mkdir $d -Force | Out-Null; irm https://raw.githubusercontent.com/cadfan/darner-setup/main/setup-darner.ps1 -OutFile "$d\setup-darner.ps1"; irm https://raw.githubusercontent.com/cadfan/darner-setup/main/Darner.cmd -OutFile "$d\Darner.cmd"; & "$d\Darner.cmd"
@@ -84,8 +84,8 @@ Whenever you want to play:
 
 ## Quick Tips for Playing
 
+- **First run (and first run after any Darner or NVIDIA driver update) will be very slow:** It has to compile shaders for your graphics card. Be patient and **wait until you are loaded into the game world**, then press **`Alt + F4`** to close the game cleanly so all the compiled shaders are saved. When you launch again, it will be much faster and smoother!
 - **Plain grey screen after the intro logos?** That's normal — press **Enter** on your keyboard (or **Start / A** on a controller).
-- **First few minutes stutter a little?** That's normal on your very first run while shaders are being prepared. Future launches are much smoother.
 - **Want to change graphics or controller settings?** Press **`F1`** while in-game.
 - **Have download links instead of already-downloaded `.zip` files?** Pick **`[5] Download Game Archives`** from the menu, paste the links, and it will download them into `Downloads` (and resume automatically if interrupted).
 

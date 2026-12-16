@@ -78,7 +78,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.2.1'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 
 $ManagerDir = Join-Path $env:LOCALAPPDATA 'DarnerManager'
@@ -1462,6 +1462,9 @@ function Invoke-InstallPath {
     Write-Host '  CLI commands: darner | darner play | darner update | darner compile'
     Write-Host ''
     Write-Host 'First-run tips for a new PC:' -ForegroundColor Cyan
+    Write-Host '  - Your VERY FIRST run (and the first run after any Darner or driver update) will be very slow'
+    Write-Host '    while shaders compile. Wait until you are in the game world, then close cleanly with Alt+F4'
+    Write-Host '    so the compiled shaders are saved. Future launches will be much faster!'
     if ($script:HasNvidia) {
         Write-Host '  - First launch auto-detects settings for your GPU/VRAM (on 8 GB cards like RTX 5060: Series S + DLSS).'
         Write-Host '  - Press F1 in-game for settings (RTX 40/50 cards have built-in MFG Unlocker under F1 > Frame generation).'
