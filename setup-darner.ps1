@@ -7,16 +7,19 @@
     Double-click Darner.cmd (or run `darner` from any terminal once installed to PATH) for an
     interactive menu, or invoke any modular path directly:
 
-      -Action install : Full new-PC setup (extract & delete zips, NVIDIA driver check/update,
-                        VC++ Redist, Git, VS 2022 C++ Build Tools + Windows SDK/dxc.exe,
-                        Rust, clone Darner, compile, Agility SDK, DLSS/FSR, NVIDIA shader heap,
-                        and install `darner` to User PATH + Desktop shortcut).
-      -Action compile : Rebuild Darner from source (release or diag) and verify runtime files.
-      -Action update  : Self-update this script from GitHub (if configured), git pull Darner,
-                        recompile, and check NVIDIA driver.
-      -Action play    : Launch Darner against the unpacked game folder.
-      -Action driver  : Check and update the NVIDIA GeForce Game Ready Driver.
-      -Action menu    : Interactive menu (default when double-clicked or called with no action).
+      -Action install  : Full new-PC setup (optional resumable download, extract & delete zips,
+                         NVIDIA driver check/update, VC++ Redist, Git, VS 2022 C++ Build Tools +
+                         Windows SDK/dxc.exe, Rust, clone latest tagged release of Darner,
+                         compile, Agility SDK, DLSS/FSR, NVIDIA shader heap, and install `darner`
+                         to User PATH + Desktop shortcut).
+      -Action compile  : Rebuild Darner from source (release or diag) and verify runtime files.
+      -Action update   : Pull latest tagged release of Darner, check NVIDIA driver, and rebuild.
+      -Action play     : Launch Darner against the unpacked game folder.
+      -Action download : Download game archives to ~/Downloads (resumable, with progress bar).
+      -Action driver   : Check and update the NVIDIA GeForce Game Ready Driver.
+      -Action menu     : Interactive menu (default when double-clicked or called with no action).
+
+    This manager script automatically checks GitHub for newer versions on every run.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\setup-darner.ps1
@@ -29,12 +32,14 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'driver', 'help')]
+    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'download', 'driver', 'help')]
     [string]$Action = 'menu',
 
     [string]$InstallDir = '',
     [string]$GameDir = '',
     [string]$DownloadsDir = (Join-Path $HOME 'Downloads'),
+    [string]$GameZipUrl = '',
+    [string]$CompanionZipUrl = '',
     [string]$RepoUrl = 'https://git.gtahub.st/TrustNo1/Darner.git',
     [string]$Branch = '',
 
@@ -73,7 +78,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.1.1'
+$ScriptVersion = '1.2.0'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 
 $ManagerDir = Join-Path $env:LOCALAPPDATA 'DarnerManager'
@@ -233,8 +238,17 @@ function Test-CommandExists {
 function Invoke-DownloadFile {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
-        [Parameter(Mandatory = $true)][string]$Destination
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [switch]$Resumable
     )
+    if ($Resumable -and (Test-CommandExists 'curl.exe')) {
+        # Windows 10/11 built-in curl.exe supports HTTP resume (-C -) and a live progress bar.
+        & curl.exe -fL -C - --progress-bar -o $Destination $Url
+        if ($LASTEXITCODE -eq 0) {
+            return
+        }
+        Write-Warn "curl.exe exited with code $LASTEXITCODE; falling back to Invoke-WebRequest..."
+    }
     $oldProgress = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
     try {
@@ -473,52 +487,56 @@ function Invoke-SystemPreflight {
 # ===========================================================================
 
 function Invoke-SelfUpdate {
+    param([switch]$Quiet)
     if ($SkipSelfUpdate) {
-        Write-Info 'Script self-update skipped (-SkipSelfUpdate).'
         return $false
     }
     $baseUrl = $script:Config.ScriptRepo
     if ([string]::IsNullOrWhiteSpace($baseUrl)) {
-        Write-Info 'No GitHub ScriptRepo configured; skipping script self-update.'
         return $false
     }
     $baseUrl = $baseUrl.TrimEnd('/')
     $remotePs1Url = "$baseUrl/setup-darner.ps1"
     $remoteCmdUrl = "$baseUrl/Darner.cmd"
 
-    if (-not $PSCmdlet.ShouldProcess($remotePs1Url, 'Check GitHub for newer setup-darner.ps1')) {
+    if ($WhatIfPreference) {
+        if (-not $Quiet) {
+            $null = $PSCmdlet.ShouldProcess($remotePs1Url, 'Check GitHub for newer setup-darner.ps1')
+        }
         return $false
     }
 
     try {
         New-Item -ItemType Directory -Force -Path $script:TempDir | Out-Null
         $tmpPs1 = Join-Path $script:TempDir 'setup-darner.remote.ps1'
-        Write-Info "Checking for script updates at $remotePs1Url ..."
+        if (-not $Quiet) {
+            Write-Info "Checking GitHub for manager updates..."
+        }
         Invoke-DownloadFile -Url $remotePs1Url -Destination $tmpPs1
 
         $localHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
         $remoteHash = (Get-FileHash -LiteralPath $tmpPs1 -Algorithm SHA256).Hash
         if ($localHash -eq $remoteHash) {
-            Write-Ok "setup-darner.ps1 is already up to date (v$ScriptVersion)."
+            if (-not $Quiet) {
+                Write-Ok "Darner Manager is up to date (v$ScriptVersion)."
+            }
             return $false
         }
 
-        # Validate downloaded script parses cleanly before overwriting!
+        # Validate downloaded script parses cleanly before overwriting.
         $tokens = $null
         $parseErrors = $null
         $null = [System.Management.Automation.Language.Parser]::ParseFile($tmpPs1, [ref]$tokens, [ref]$parseErrors)
         if ($parseErrors -and $parseErrors.Count -gt 0) {
-            Write-Warn 'Downloaded setup-darner.ps1 failed syntax validation; skipping self-update.'
+            Write-Warn 'Downloaded setup-darner.ps1 failed syntax validation; skipping automatic update.'
             return $false
         }
 
         Copy-Item -LiteralPath $tmpPs1 -Destination $PSCommandPath -Force
-        # Also update the managed copy in %LOCALAPPDATA%\DarnerManager if different.
         $managedPs1 = Join-Path $ManagerDir 'setup-darner.ps1'
         if ((Test-Path -LiteralPath $ManagerDir) -and ($managedPs1 -ne $PSCommandPath)) {
             Copy-Item -LiteralPath $tmpPs1 -Destination $managedPs1 -Force
         }
-        # Best-effort update of Darner.cmd as well.
         try {
             $tmpCmd = Join-Path $script:TempDir 'Darner.remote.cmd'
             Invoke-DownloadFile -Url $remoteCmdUrl -Destination $tmpCmd
@@ -526,14 +544,49 @@ function Invoke-SelfUpdate {
             if (Test-Path -LiteralPath $localCmd) {
                 Copy-Item -LiteralPath $tmpCmd -Destination $localCmd -Force
             }
+            $managedCmd = Join-Path $ManagerDir 'darner.cmd'
+            if (Test-Path -LiteralPath $managedCmd) {
+                Copy-Item -LiteralPath $tmpCmd -Destination $managedCmd -Force
+            }
         } catch { }
 
-        Write-Ok 'Updated setup-darner.ps1 from GitHub!'
+        Write-Ok 'Updated Darner Manager automatically from GitHub — restarting with the new version...'
         return $true
     } catch {
-        Write-Warn ("Could not check GitHub for script updates: {0}" -f $_.Exception.Message)
+        if (-not $Quiet) {
+            Write-Info ("Offline or GitHub unreachable ({0}); continuing with local version." -f $_.Exception.Message)
+        }
         return $false
     }
+}
+
+function Invoke-RelaunchSelf {
+    $relaunchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Action', $Action, '-SkipSelfUpdate')
+    if (-not [string]::IsNullOrWhiteSpace($InstallDir))      { $relaunchArgs += @('-InstallDir', $InstallDir) }
+    if (-not [string]::IsNullOrWhiteSpace($GameDir))         { $relaunchArgs += @('-GameDir', $GameDir) }
+    if ($PSBoundParameters.ContainsKey('DownloadsDir'))       { $relaunchArgs += @('-DownloadsDir', $DownloadsDir) }
+    if (-not [string]::IsNullOrWhiteSpace($GameZipUrl))      { $relaunchArgs += @('-GameZipUrl', $GameZipUrl) }
+    if (-not [string]::IsNullOrWhiteSpace($CompanionZipUrl)) { $relaunchArgs += @('-CompanionZipUrl', $CompanionZipUrl) }
+    if ($PSBoundParameters.ContainsKey('RepoUrl'))            { $relaunchArgs += @('-RepoUrl', $RepoUrl) }
+    if (-not [string]::IsNullOrWhiteSpace($Branch))          { $relaunchArgs += @('-Branch', $Branch) }
+    if (-not [string]::IsNullOrWhiteSpace($BuildProfile))    { $relaunchArgs += @('-BuildProfile', $BuildProfile) }
+    if (-not [string]::IsNullOrWhiteSpace($LocalDarnerExe))  { $relaunchArgs += @('-LocalDarnerExe', $LocalDarnerExe) }
+    if (-not [string]::IsNullOrWhiteSpace($ScriptRepo))      { $relaunchArgs += @('-ScriptRepo', $ScriptRepo) }
+    if (-not [string]::IsNullOrWhiteSpace($Console))         { $relaunchArgs += @('-Console', $Console) }
+    if ($KeepZips)        { $relaunchArgs += '-KeepZips' }
+    if ($RunTests)        { $relaunchArgs += '-RunTests' }
+    if ($SkipExtract)     { $relaunchArgs += '-SkipExtract' }
+    if ($SkipDriverCheck) { $relaunchArgs += '-SkipDriverCheck' }
+    if ($SkipPrereqs)     { $relaunchArgs += '-SkipPrereqs' }
+    if ($SkipBuild)       { $relaunchArgs += '-SkipBuild' }
+    if ($SkipUpscalers)   { $relaunchArgs += '-SkipUpscalers' }
+    if ($SkipNvProfile)   { $relaunchArgs += '-SkipNvProfile' }
+    if ($SkipPathInstall) { $relaunchArgs += '-SkipPathInstall' }
+    if ($PauseOnExit)     { $relaunchArgs += '-PauseOnExit' }
+    if ($NonInteractive)  { $relaunchArgs += '-NonInteractive' }
+    if ($WhatIfPreference){ $relaunchArgs += '-WhatIf' }
+    & powershell.exe @relaunchArgs
+    exit $LASTEXITCODE
 }
 
 # ===========================================================================
@@ -659,6 +712,91 @@ function Invoke-NvidiaDriverCheck {
         }
     } catch {
         Write-Warn ("Could not check/update NVIDIA driver: {0}" -f $_.Exception.Message)
+    }
+}
+
+# ===========================================================================
+# Module: Resumable Game Archive Downloader
+# ===========================================================================
+
+function Get-FileNameFromUrl {
+    param([Parameter(Mandatory = $true)][string]$Url)
+    try {
+        $uri = [System.Uri]$Url
+        $leaf = [System.IO.Path]::GetFileName($uri.AbsolutePath)
+        if (-not [string]::IsNullOrWhiteSpace($leaf)) {
+            return [System.Uri]::UnescapeDataString($leaf)
+        }
+    } catch { }
+    return 'download.zip'
+}
+
+function Invoke-DownloadGameArchives {
+    param([switch]$Standalone)
+    if ($Standalone) {
+        Write-Banner 'Download Game Archives'
+    }
+
+    New-Item -ItemType Directory -Force -Path $DownloadsDir | Out-Null
+
+    # Collect URLs from CLI params, optional local urls.txt, or interactive prompt.
+    $urls = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($GameZipUrl))      { $urls.Add($GameZipUrl.Trim()) | Out-Null }
+    if (-not [string]::IsNullOrWhiteSpace($CompanionZipUrl)) { $urls.Add($CompanionZipUrl.Trim()) | Out-Null }
+
+    if ($urls.Count -eq 0) {
+        $urlFiles = @(
+            (Join-Path $PSScriptRoot 'urls.txt'),
+            (Join-Path $ManagerDir 'urls.txt'),
+            (Join-Path $DownloadsDir 'urls.txt')
+        )
+        $foundUrlFile = $urlFiles | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if ($foundUrlFile) {
+            Write-Info "Reading download URLs from $foundUrlFile ..."
+            Get-Content -LiteralPath $foundUrlFile -ErrorAction SilentlyContinue | ForEach-Object {
+                $line = $_.Trim()
+                if ($line -and -not $line.StartsWith('#') -and ($line -match '^https?://')) {
+                    $urls.Add($line) | Out-Null
+                }
+            }
+        }
+    }
+
+    if ($urls.Count -eq 0 -and -not $NonInteractive) {
+        if ($Standalone) {
+            Write-Host '  Paste one or more archive URLs to download into your Downloads folder.' -ForegroundColor Gray
+            Write-Host '  (Press Enter on a blank line when done.)' -ForegroundColor Gray
+            while ($true) {
+                $u = Read-Host '  Archive URL (or Enter to finish)'
+                if ([string]::IsNullOrWhiteSpace($u)) { break }
+                $cleaned = $u.Trim().Trim('"')
+                if ($cleaned -match '^https?://') {
+                    $urls.Add($cleaned) | Out-Null
+                } else {
+                    Write-Warn "Skipping invalid URL: $cleaned"
+                }
+            }
+        }
+    }
+
+    if ($urls.Count -eq 0) {
+        if ($Standalone) {
+            Write-Info 'No URLs provided.'
+        }
+        return
+    }
+
+    foreach ($url in $urls) {
+        $fileName = Get-FileNameFromUrl -Url $url
+        $destPath = Join-Path $DownloadsDir $fileName
+        if ($PSCmdlet.ShouldProcess($destPath, "Download $url (resumable)")) {
+            Write-Info "Downloading $fileName -> $destPath ..."
+            Invoke-DownloadFile -Url $url -Destination $destPath -Resumable
+            if (Test-Path -LiteralPath $destPath) {
+                $sz = (Get-Item -LiteralPath $destPath).Length
+                Write-Ok ("Downloaded {0} ({1:N1} MB)" -f $fileName, ($sz / 1MB))
+            }
+        }
     }
 }
 
@@ -862,19 +1000,76 @@ function Invoke-InstallPrerequisites {
 }
 
 # ===========================================================================
-# Module: Clone / Pull Darner Repository
+# Module: Clone / Sync Darner Repository (Latest Tagged Release by Default)
 # ===========================================================================
+
+function Get-LatestReleaseTag {
+    param([Parameter(Mandatory = $true)][string]$RepoUrl)
+    try {
+        $lines = & git ls-remote --tags --refs $RepoUrl 'v*' 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $lines) { return $null }
+        $tags = @()
+        foreach ($line in $lines) {
+            if ($line -match 'refs/tags/(v[^\s]+)$') {
+                $tags += $Matches[1]
+            }
+        }
+        if ($tags.Count -eq 0) { return $null }
+        # Sort vYYYY.MM.DD.NN tags descending lexicographically (zero-padded segments sort naturally).
+        return ($tags | Sort-Object -Descending | Select-Object -First 1)
+    } catch {
+        return $null
+    }
+}
 
 function Invoke-SyncRepository {
     $repoDir = $script:Config.InstallDir
     $repoUrl = $script:Config.RepoUrl
     $branch = $script:Config.Branch
+    $changed = $true
+
+    $targetTag = $null
+    if ([string]::IsNullOrWhiteSpace($branch)) {
+        if (Test-CommandExists 'git') {
+            $targetTag = Get-LatestReleaseTag -RepoUrl $repoUrl
+            if ($targetTag) {
+                Write-Info "Latest Darner release tag: $targetTag"
+            } else {
+                Write-Info 'Could not query remote release tags; will use default branch.'
+            }
+        }
+    }
 
     if (Test-Path -LiteralPath (Join-Path $repoDir '.git')) {
         Write-Ok "Existing repository found at $repoDir"
-        if ($PSCmdlet.ShouldProcess($repoDir, 'git pull --ff-only')) {
+        if ($PSCmdlet.ShouldProcess($repoDir, $(if ($targetTag) { "Fetch tags and checkout release $targetTag" } else { 'git pull --ff-only' }))) {
             $dirty = (& git -C $repoDir status --porcelain) -join ''
-            if ([string]::IsNullOrWhiteSpace($dirty)) {
+            if (-not [string]::IsNullOrWhiteSpace($dirty)) {
+                Write-Info 'Working tree has local changes; skipping git update.'
+            } elseif ($targetTag) {
+                $beforeSha = (& git -C $repoDir rev-parse HEAD 2>$null) -join ''
+                Write-Info "Fetching tags from $repoUrl ..."
+                & git -C $repoDir fetch --tags --force origin
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warn 'git fetch --tags failed; keeping current checkout.'
+                } else {
+                    & git -C $repoDir checkout --detach $targetTag
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warn "git checkout $targetTag failed; keeping current checkout."
+                    } else {
+                        $afterSha = (& git -C $repoDir rev-parse HEAD 2>$null) -join ''
+                        $changed = ($beforeSha -ne $afterSha)
+                        if ($changed) {
+                            Write-Ok "Updated Darner source to release $targetTag"
+                        } else {
+                            Write-Ok "Darner source is already on latest release $targetTag"
+                        }
+                    }
+                }
+            } else {
+                if (-not [string]::IsNullOrWhiteSpace($branch)) {
+                    & git -C $repoDir checkout $branch 2>$null
+                }
                 Write-Info 'Pulling latest Darner changes...'
                 & git -C $repoDir pull --ff-only
                 if ($LASTEXITCODE -ne 0) {
@@ -882,8 +1077,6 @@ function Invoke-SyncRepository {
                 } else {
                     Write-Ok ("HEAD is now at: {0}" -f ((& git -C $repoDir log -1 --format='%h %s') -join ''))
                 }
-            } else {
-                Write-Info 'Working tree has local changes; skipping git pull.'
             }
         }
     } else {
@@ -893,18 +1086,20 @@ function Invoke-SyncRepository {
                 New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
             }
         }
-        if ($PSCmdlet.ShouldProcess($repoDir, "git clone $repoUrl")) {
+        $cloneTarget = if ($targetTag) { $targetTag } elseif (-not [string]::IsNullOrWhiteSpace($branch)) { $branch } else { '' }
+        $cloneDesc = if ($cloneTarget) { "git clone $repoUrl (ref: $cloneTarget)" } else { "git clone $repoUrl" }
+        if ($PSCmdlet.ShouldProcess($repoDir, $cloneDesc)) {
             $cloneArgs = @('clone')
-            if (-not [string]::IsNullOrWhiteSpace($branch)) {
-                $cloneArgs += @('--branch', $branch)
+            if ($cloneTarget) {
+                $cloneArgs += @('--branch', $cloneTarget)
             }
             $cloneArgs += @($repoUrl, $repoDir)
-            Write-Info "Cloning $repoUrl -> $repoDir ..."
+            Write-Info "Cloning $repoUrl -> $repoDir $(if ($cloneTarget) { "($cloneTarget)" }) ..."
             & git @cloneArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "git clone failed with exit code $LASTEXITCODE."
             }
-            Write-Ok "Cloned Darner into $repoDir"
+            Write-Ok "Cloned Darner $(if ($cloneTarget) { $cloneTarget }) into $repoDir"
         }
     }
 
@@ -924,6 +1119,8 @@ function Invoke-SyncRepository {
             }
         }
     }
+
+    return $changed
 }
 
 # ===========================================================================
@@ -1227,7 +1424,8 @@ function Invoke-InstallPath {
     Write-Step 'System and GPU preflight'
     Invoke-SystemPreflight
 
-    Write-Step 'Detect, extract, and clean up game archives'
+    Write-Step 'Download (if URLs provided), extract, and clean up game archives'
+    Invoke-DownloadGameArchives
     Invoke-ExtractGameArchives
 
     Write-Step 'Check / update NVIDIA GeForce Game Ready Driver'
@@ -1236,8 +1434,8 @@ function Invoke-InstallPath {
     Write-Step 'Install build prerequisites (VC++ Redist, Git, VS 2022 C++ Build Tools, Rust)'
     Invoke-InstallPrerequisites
 
-    Write-Step 'Clone / update Darner repository'
-    Invoke-SyncRepository
+    Write-Step 'Clone / sync latest tagged release of Darner'
+    $null = Invoke-SyncRepository
 
     Write-Step "Compile Darner from source (profile: $($script:Config.BuildProfile))"
     Invoke-CompilePath
@@ -1273,36 +1471,22 @@ function Invoke-InstallPath {
 }
 
 function Invoke-UpdatePath {
-    Write-Banner "Darner Update (v$ScriptVersion)"
-    Reset-Steps -Total 5
-
-    Write-Step 'Check for manager script updates (GitHub)'
-    $updatedSelf = Invoke-SelfUpdate
-    if ($updatedSelf) {
-        Write-Info 'Relaunching updated setup-darner.ps1 to finish update...'
-        $relaunchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Action', 'update', '-SkipSelfUpdate')
-        if ($NonInteractive)  { $relaunchArgs += '-NonInteractive' }
-        if ($SkipDriverCheck) { $relaunchArgs += '-SkipDriverCheck' }
-        if ($SkipBuild)       { $relaunchArgs += '-SkipBuild' }
-        if ($SkipUpscalers)   { $relaunchArgs += '-SkipUpscalers' }
-        if ($SkipNvProfile)   { $relaunchArgs += '-SkipNvProfile' }
-        if ($RunTests)        { $relaunchArgs += '-RunTests' }
-        if ($WhatIfPreference){ $relaunchArgs += '-WhatIf' }
-        & powershell.exe @relaunchArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "Relaunched setup-darner.ps1 exited with code $LASTEXITCODE."
-        }
-        return
-    }
+    Write-Banner "Update Darner (v$ScriptVersion)"
+    Reset-Steps -Total 4
 
     Write-Step 'Check / update NVIDIA GeForce Game Ready Driver'
     Invoke-NvidiaDriverCheck
 
-    Write-Step 'Pull latest Darner source'
-    Invoke-SyncRepository
+    Write-Step 'Sync latest tagged release of Darner'
+    $changed = Invoke-SyncRepository
 
     Write-Step "Rebuild Darner (profile: $($script:Config.BuildProfile))"
-    Invoke-CompilePath
+    $builtExe = Get-BuiltExePath
+    if ($changed -or -not (Test-Path -LiteralPath $builtExe) -or $WhatIfPreference) {
+        Invoke-CompilePath
+    } else {
+        Write-Ok "Already built for the latest release ($builtExe). Use 'darner compile' to force a rebuild."
+    }
 
     Write-Step 'Verify runtime files & PATH shim'
     Invoke-ProvisionRuntime
@@ -1374,9 +1558,10 @@ function Show-Help {
     Write-Banner "Darner Manager v$ScriptVersion - Commands"
     Write-Host '  darner             Interactive menu (default when double-clicking Darner.cmd)'
     Write-Host '  darner play        Launch Darner against your game folder'
-    Write-Host '  darner install     Full new-PC setup (extract & delete zips, NVIDIA driver, prereqs, build, PATH)'
-    Write-Host '  darner update      Self-update script (GitHub) + NVIDIA check + git pull + rebuild'
+    Write-Host '  darner install     Full new-PC setup (extract & delete zips, NVIDIA driver, prereqs, latest release build, PATH)'
+    Write-Host '  darner update      Pull latest tagged release of Darner + check NVIDIA driver + rebuild'
     Write-Host '  darner compile     Rebuild Darner from source and verify runtime files'
+    Write-Host '  darner download    Download game archive URLs into ~/Downloads (resumable)'
     Write-Host '  darner driver      Check and update NVIDIA GeForce Game Ready Driver'
     Write-Host ''
     Write-Host '  Optional flags: -BuildProfile diag | -KeepZips | -RunTests | -SkipDriverCheck | -WhatIf'
@@ -1395,25 +1580,27 @@ function Show-InteractiveMenu {
         Write-Host ''
         Write-Host '  [1] Play Darner' -ForegroundColor White
         Write-Host '  [2] Install / Full New-PC Setup' -ForegroundColor White
-        Write-Host '  [3] Update (Script + NVIDIA + Darner + Rebuild)' -ForegroundColor White
+        Write-Host '  [3] Update Darner (Latest Release + NVIDIA Driver)' -ForegroundColor White
         Write-Host '  [4] Compile / Rebuild from Source' -ForegroundColor White
-        Write-Host '  [5] Check / Update NVIDIA Driver' -ForegroundColor White
+        Write-Host '  [5] Download Game Archives (Resumable)' -ForegroundColor White
+        Write-Host '  [6] Check / Update NVIDIA Driver' -ForegroundColor White
         Write-Host '  [Q] Quit' -ForegroundColor Gray
         Write-Host ''
 
-        $choice = (Read-Host 'Choose an option [1-5, Q]').Trim().ToUpperInvariant()
+        $choice = (Read-Host 'Choose an option [1-6, Q]').Trim().ToUpperInvariant()
         try {
             switch ($choice) {
                 '1' { Invoke-PlayPath }
                 '2' { Invoke-InstallPath }
                 '3' { Invoke-UpdatePath }
                 '4' { Invoke-CompilePath -Standalone }
-                '5' {
+                '5' { Invoke-DownloadGameArchives -Standalone }
+                '6' {
                     Write-Banner 'NVIDIA Driver Check'
                     Invoke-NvidiaDriverCheck
                 }
                 'Q' { return }
-                default { Write-Warn "Unknown option '$choice'. Enter 1-5 or Q." }
+                default { Write-Warn "Unknown option '$choice'. Enter 1-6 or Q." }
             }
         } catch {
             Write-Host ''
@@ -1426,10 +1613,15 @@ function Show-InteractiveMenu {
 }
 
 # ===========================================================================
-# Main Entrypoint (with guaranteed pause-on-exit when requested)
+# Main Entrypoint (automatic GitHub self-update + guaranteed pause-on-exit)
 # ===========================================================================
 $exitCode = 0
 try {
+    # Automatically check GitHub for a newer manager script on every run.
+    if (Invoke-SelfUpdate -Quiet) {
+        Invoke-RelaunchSelf
+    }
+
     switch ($Action) {
         'menu' {
             if ($NonInteractive) {
@@ -1438,15 +1630,16 @@ try {
                 Show-InteractiveMenu
             }
         }
-        'install' { Invoke-InstallPath }
-        'compile' { Invoke-CompilePath -Standalone }
-        'update'  { Invoke-UpdatePath }
-        'play'    { Invoke-PlayPath }
-        'driver'  {
+        'install'  { Invoke-InstallPath }
+        'compile'  { Invoke-CompilePath -Standalone }
+        'update'   { Invoke-UpdatePath }
+        'play'     { Invoke-PlayPath }
+        'download' { Invoke-DownloadGameArchives -Standalone }
+        'driver'   {
             Write-Banner 'NVIDIA Driver Check'
             Invoke-NvidiaDriverCheck
         }
-        'help'    { Show-Help }
+        'help'     { Show-Help }
     }
 
     if ($script:Warnings.Count -gt 0 -and $Action -ne 'menu') {

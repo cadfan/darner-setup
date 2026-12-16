@@ -1,45 +1,94 @@
-# Darner Setup & Manager (Windows)
+# Easy Darner Setup for Windows
 
-A Windows PowerShell 5.1-compatible setup, builder, updater, and launcher for building and running [Darner](https://git.gtahub.st/TrustNo1/Darner) from source on a new Windows 10/11 PC.
+This tool sets up everything you need to play on a brand-new Windows PC — **no coding or computer knowledge required**.
 
-> **Note:** This repository contains only setup and management scripts — no game files, binaries, or proprietary SDK DLLs.
+It automatically installs what's needed, unpacks your game files, checks for graphics driver updates, builds the latest official release of Darner, and puts a **Darner** icon right on your Desktop.
 
-## Quick Start (Double-Click)
+---
 
-1. Download **`Darner.cmd`** and **`setup-darner.ps1`** into the same folder (or download the repo ZIP and extract it).
-2. Double-click **`Darner.cmd`**.
-3. Pick **`[2] Install / Full New-PC Setup`** on first run.
+## Before You Start
 
-## Or Bootstrap from PowerShell (One-Liner)
+1. **Make sure your game `.zip` files are in your `Downloads` folder** (or have their download links ready).
+2. **Plug your monitor into your graphics card** (the lower horizontal ports on the back of the PC — not the ports near the USB plugs).
+
+---
+
+## Step 1: Open Windows PowerShell
+
+1. Press the **Windows key** on your keyboard (or click the Start button).
+2. Type **`PowerShell`**.
+3. Click **Windows PowerShell** (the blue icon).
+
+```text
+  Start Menu -> type "PowerShell" -> click "Windows PowerShell"
+```
+
+---
+
+## Step 2: Copy & Paste This One Command
+
+Click the **copy** button on the box below, right-click inside the blue PowerShell window to paste it, and press **Enter**:
 
 ```powershell
 $d = "$env:LOCALAPPDATA\DarnerManager"; mkdir $d -Force | Out-Null; irm https://raw.githubusercontent.com/cadfan/darner-setup/main/setup-darner.ps1 -OutFile "$d\setup-darner.ps1"; irm https://raw.githubusercontent.com/cadfan/darner-setup/main/Darner.cmd -OutFile "$d\Darner.cmd"; & "$d\Darner.cmd"
 ```
 
-## What `Install` Does
+---
 
-- Preflights 64-bit Windows, GPU(s), `winget`, and disk space.
-- Auto-detects and extracts pre-downloaded game archives in `~/Downloads` (using fast Zip64-safe `tar.exe`) and deletes the `.zip` files once extracted files are verified (pass `-KeepZips` to keep them).
-- Checks your installed NVIDIA driver and offers to download/install the latest WHQL GeForce Game Ready Driver if outdated.
-- Installs build prerequisites idempotently:
-  - Visual C++ 2015–2022 x64 Redistributable
-  - Git for Windows
-  - Visual Studio 2022 C++ Build Tools + Windows 10/11 SDK (`cl.exe` and `dxc.exe`)
-  - Rust (`rustup`)
-- Clones Darner and builds `target\release\darner.exe` (with compiled replacement shaders).
-- Provisions runtime files beside `darner.exe`:
-  - DirectX 12 Agility SDK (`D3D12\D3D12Core.dll`) from a local `darner.exe` or official Microsoft NuGet package
-  - DLSS / FSR upscaler DLLs (`darner.exe get-dlss` / `get-fsr`)
-  - NVIDIA 2048 MiB shader heap (`darner.exe nv-profile --mb 2048`)
-- Installs `darner` into your User `PATH` and creates a `Darner` Desktop shortcut.
+## Step 3: Run First-Time Setup
 
-## CLI Commands (after Install)
+A menu will pop up like this:
 
-```powershell
-darner            # Open interactive menu
-darner play       # Launch Darner
-darner update     # Auto-update these scripts from GitHub + check NVIDIA driver + git pull + rebuild
-darner compile    # Rebuild Darner from source
-darner install    # Re-run full setup
-darner driver     # Check / update NVIDIA GeForce Game Ready Driver
+```text
+============================================================
+  Darner Manager
+============================================================
+
+  [1] Play Darner
+  [2] Install / Full New-PC Setup
+  [3] Update Darner (Latest Release + NVIDIA Driver)
+  [4] Compile / Rebuild from Source
+  [5] Download Game Archives (Resumable)
+  [6] Check / Update NVIDIA Driver
+  [Q] Quit
+
+Choose an option [1-6, Q]:
 ```
+
+1. Type **`2`** and press **Enter**.
+2. Wait while it sets everything up (the first time takes **10–15 minutes** because it installs Microsoft's tools and builds Darner).
+3. **If Windows asks "Do you want to allow this app to make changes?"**, click **Yes**.
+4. **If it updates your NVIDIA graphics driver**, your screen may flicker black for a second — that is completely normal.
+5. Once your `.zip` files are unpacked and verified, they are **deleted automatically** to save space on your SSD.
+
+---
+
+## Step 4: Play!
+
+When setup finishes, you will have a **Darner** shortcut on your Desktop.
+
+Whenever you want to play:
+1. **Double-click the `Darner` icon on your Desktop.**
+2. Type **`1`** and press **Enter**.
+
+*(You can also open any terminal or press `Win + R` and type `darner play`.)*
+
+---
+
+## How to Update Later
+
+- **This setup tool updates itself automatically** every time you open it — you never need to update it manually.
+- **To update Darner to a newer release:** double-click **Darner** on your Desktop, type **`3`**, and press **Enter**.
+
+---
+
+## Quick Tips for Playing
+
+- **Plain grey screen after the intro logos?** That's normal — press **Enter** on your keyboard (or **Start / A** on a controller).
+- **First few minutes stutter a little?** That's normal on your very first run while shaders are being prepared. Future launches are much smoother.
+- **Want to change graphics or controller settings?** Press **`F1`** while in-game.
+- **Have download links instead of already-downloaded `.zip` files?** Pick **`[5] Download Game Archives`** from the menu, paste the links, and it will download them into `Downloads` (and resume automatically if interrupted).
+
+---
+
+*This repository contains only open-source setup scripts — no game files, binaries, or proprietary DLLs.*
