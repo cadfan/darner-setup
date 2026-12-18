@@ -78,7 +78,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.2'
+$ScriptVersion = '1.2.3'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 
 $ManagerDir = Join-Path $env:LOCALAPPDATA 'DarnerManager'
@@ -235,6 +235,51 @@ function Test-CommandExists {
     return ($null -ne (Get-Command $Name -ErrorAction SilentlyContinue))
 }
 
+function Test-ZipHasEocd {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($fs.Length -lt 22) { return $false }
+        $tailLen = [int][Math]::Min($fs.Length, 65557)
+        $null = $fs.Seek($fs.Length - $tailLen, [System.IO.SeekOrigin]::Begin)
+        $buf = New-Object byte[] $tailLen
+        $read = 0
+        while ($read -lt $tailLen) {
+            $n = $fs.Read($buf, $read, $tailLen - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        for ($i = $read - 22; $i -ge 0; $i--) {
+            if ($buf[$i] -eq 0x50 -and $buf[$i + 1] -eq 0x4B -and $buf[$i + 2] -eq 0x05 -and $buf[$i + 3] -eq 0x06) {
+                return $true
+            }
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+function Get-RemoteContentLength {
+    param([Parameter(Mandatory = $true)][string]$Url)
+    try {
+        $headers = & curl.exe -sIL --connect-timeout 15 --max-time 30 $Url 2>$null
+        if ($LASTEXITCODE -eq 0 -and $headers) {
+            $matchesCL = @($headers | Where-Object { $_ -match '(?i)^content-length:\s*(\d+)\s*$' })
+            if ($matchesCL.Count -gt 0) {
+                if ($matchesCL[-1] -match '(\d+)') {
+                    return [int64]$Matches[1]
+                }
+            }
+        }
+    } catch { }
+    return [int64]-1
+}
+
 function Invoke-DownloadFile {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -243,11 +288,67 @@ function Invoke-DownloadFile {
     )
     if ($Resumable -and (Test-CommandExists 'curl.exe')) {
         # Windows 10/11 built-in curl.exe supports HTTP resume (-C -) and a live progress bar.
-        & curl.exe -fL -C - --progress-bar -o $Destination $Url
-        if ($LASTEXITCODE -eq 0) {
-            return
+        # Auto-retry on transient drops (e.g. code 18 partial transfer, 28 stall/timeout, 56 recv reset)
+        # instead of falling back to non-resumable Invoke-WebRequest (which would wipe partial progress).
+        $remoteSize = Get-RemoteContentLength -Url $Url
+        $isZip = $Destination -match '(?i)\.zip$'
+        if (Test-Path -LiteralPath $Destination) {
+            $existingSize = (Get-Item -LiteralPath $Destination).Length
+            if ($remoteSize -gt 0 -and $existingSize -eq $remoteSize) {
+                if (-not $isZip -or (Test-ZipHasEocd -Path $Destination)) {
+                    Write-Ok ("Already complete ({0:N1} MB); skipping download." -f ($existingSize / 1MB))
+                    return
+                }
+            } elseif ($remoteSize -gt 0 -and $existingSize -gt $remoteSize) {
+                Write-Warn "Existing partial file is larger than remote size ($existingSize > $remoteSize); restarting download..."
+                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+            }
         }
-        Write-Warn "curl.exe exited with code $LASTEXITCODE; falling back to Invoke-WebRequest..."
+
+        $maxAttempts = 30
+        $attempt = 0
+        $lastSize = if (Test-Path -LiteralPath $Destination) { (Get-Item -LiteralPath $Destination).Length } else { [int64]0 }
+        $stalledAttempts = 0
+
+        while ($attempt -lt $maxAttempts) {
+            $attempt++
+            & curl.exe -fL -C - --connect-timeout 30 --speed-limit 10240 --speed-time 60 --progress-bar -o $Destination $Url
+            $rc = $LASTEXITCODE
+            $curSize = if (Test-Path -LiteralPath $Destination) { (Get-Item -LiteralPath $Destination).Length } else { [int64]0 }
+
+            if ($rc -eq 0) {
+                if ($remoteSize -gt 0 -and $curSize -lt $remoteSize) {
+                    Write-Warn ("Download ended early ({0:N1} / {1:N1} MB). Resuming..." -f ($curSize / 1MB), ($remoteSize / 1MB))
+                } else {
+                    return
+                }
+            } elseif ($rc -eq 33) {
+                # HTTP range error: either already at EOF or server rejected Range header.
+                if ($remoteSize -gt 0 -and $curSize -eq $remoteSize) {
+                    return
+                }
+                if ($isZip -and (Test-ZipHasEocd -Path $Destination)) {
+                    return
+                }
+                throw "Server rejected resume (curl code 33) at $curSize bytes. Delete the partial file and try again, or use a torrent."
+            }
+
+            if ($curSize -gt $lastSize) {
+                $stalledAttempts = 0
+                $lastSize = $curSize
+            } else {
+                $stalledAttempts++
+            }
+
+            if ($attempt -ge $maxAttempts -or $stalledAttempts -ge 8) {
+                throw ("Download failed after {0} attempt(s) (curl code {1}, {2:N1} MB saved). Re-run Darner Manager to resume from where it stopped." -f $attempt, $rc, ($curSize / 1MB))
+            }
+
+            $delay = [Math]::Min(5 * $stalledAttempts + 5, 30)
+            Write-Warn ("Connection interrupted (curl code {0}; {1:N1} MB saved). Auto-resuming in {2}s (attempt {3}/{4})..." -f $rc, ($curSize / 1MB), $delay, ($attempt + 1), $maxAttempts)
+            Start-Sleep -Seconds $delay
+        }
+        return
     }
     $oldProgress = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
@@ -368,12 +469,16 @@ function Expand-ZipFast {
         [Parameter(Mandatory = $true)][string]$ZipPath,
         [Parameter(Mandatory = $true)][string]$Destination
     )
+    if (-not (Test-ZipHasEocd -Path $ZipPath)) {
+        $szGb = if (Test-Path -LiteralPath $ZipPath) { (Get-Item -LiteralPath $ZipPath).Length / 1GB } else { 0 }
+        throw ("Archive '{0}' ({1:N1} GB) is incomplete or truncated. Run option [2] or [5] and paste its URL to resume the download before extracting." -f (Split-Path -Leaf $ZipPath), $szGb)
+    }
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
     if (Test-CommandExists 'tar.exe') {
         Write-Info "Extracting $(Split-Path -Leaf $ZipPath) -> $Destination (using tar.exe)..."
         & tar.exe -xf $ZipPath -C $Destination
         if ($LASTEXITCODE -eq 0) { return }
-        Write-Warn "tar.exe exited with code $LASTEXITCODE; falling back to Expand-Archive..."
+        throw ("tar.exe failed extracting '{0}' (exit code {1}). Check free disk space or re-run option [5] to verify/resume the download." -f (Split-Path -Leaf $ZipPath), $LASTEXITCODE)
     }
     Write-Info "Extracting $(Split-Path -Leaf $ZipPath) -> $Destination (using Expand-Archive)..."
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $Destination -Force
@@ -768,12 +873,27 @@ function Invoke-DownloadGameArchives {
             # During Install: if the game isn't unpacked yet and zips aren't in Downloads, prompt to paste URLs.
             $candidateGameDir = if (-not [string]::IsNullOrWhiteSpace($script:Config.GameDir)) { $script:Config.GameDir } else { Join-Path $DownloadsDir 'GTA6.Xbox.v1.0.2.1-CYBERLEEK' }
             $alreadyUnpacked = (Test-GameFolder -Path $candidateGameDir).Valid
-            $hasBaseZip = Test-Path -LiteralPath (Join-Path $DownloadsDir 'GTA6.Xbox.v1.0.2.1-CYBERLEEK.zip')
-            $hasCompZip = (Test-Path -LiteralPath (Join-Path $DownloadsDir 'early_xmas - thankyoucyberleek.zip')) -or
-                          (Test-Path -LiteralPath (Join-Path $DownloadsDir 'early_xmas%20-%20thankyoucyberleek.zip'))
-            if (-not $alreadyUnpacked -and (-not $hasBaseZip -or -not $hasCompZip)) {
+            $baseZipPath = Join-Path $DownloadsDir 'GTA6.Xbox.v1.0.2.1-CYBERLEEK.zip'
+            $compZipPath = @(
+                (Join-Path $DownloadsDir 'early_xmas - thankyoucyberleek.zip'),
+                (Join-Path $DownloadsDir 'early_xmas%20-%20thankyoucyberleek.zip')
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+
+            $hasBaseZip = Test-Path -LiteralPath $baseZipPath
+            $baseZipComplete = $hasBaseZip -and (Test-ZipHasEocd -Path $baseZipPath)
+            $hasCompZip = $null -ne $compZipPath
+            $compZipComplete = $hasCompZip -and (Test-ZipHasEocd -Path $compZipPath)
+
+            if (-not $alreadyUnpacked -and (-not $baseZipComplete -or -not $compZipComplete)) {
                 $shouldPrompt = $true
-                Write-Info "Game archives not all found in $DownloadsDir yet."
+                if ($hasBaseZip -and -not $baseZipComplete) {
+                    $gb = (Get-Item -LiteralPath $baseZipPath).Length / 1GB
+                    Write-Warn ("Found incomplete download GTA6.Xbox.v1.0.2.1-CYBERLEEK.zip ({0:N1} GB) — paste its URL below to resume." -f $gb)
+                } elseif ($hasCompZip -and -not $compZipComplete) {
+                    Write-Warn 'Found incomplete companion archive — paste its URL below to resume.'
+                } else {
+                    Write-Info "Game archives not all found in $DownloadsDir yet."
+                }
             }
         }
         if ($shouldPrompt) {
