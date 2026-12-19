@@ -15,6 +15,7 @@
       -Action compile  : Rebuild Darner from source (release or diag) and verify runtime files.
       -Action update   : Pull latest tagged release of Darner, check NVIDIA driver, and rebuild.
       -Action play     : Launch Darner against the unpacked game folder.
+      -Action preload  : Precompile shaders ahead of time (--used or --all).
       -Action download : Download game archives to ~/Downloads (resumable, with progress bar).
       -Action driver   : Check and update the NVIDIA GeForce Game Ready Driver.
       -Action menu     : Interactive menu (default when double-clicked or called with no action).
@@ -32,7 +33,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'download', 'driver', 'help')]
+    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'preload', 'download', 'driver', 'help')]
     [string]$Action = 'menu',
 
     [string]$InstallDir = '',
@@ -78,7 +79,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.3'
+$ScriptVersion = '1.2.4'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 
 $ManagerDir = Join-Path $env:LOCALAPPDATA 'DarnerManager'
@@ -264,10 +265,69 @@ function Test-ZipHasEocd {
     }
 }
 
+function Invoke-NativeQuiet {
+    # Windows PowerShell 5.1 converts native stderr into terminating ErrorRecords when
+    # $ErrorActionPreference is 'Stop' and stderr is redirected (2>$null or 2>&1).
+    param([Parameter(Mandatory = $true)][scriptblock]$ScriptBlock)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        return (& $ScriptBlock 2>$null)
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Invoke-NativeMerged {
+    param([Parameter(Mandatory = $true)][scriptblock]$ScriptBlock)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        return (& $ScriptBlock 2>&1 | ForEach-Object { "$_" })
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Test-ZipIsEncrypted {
+    # Inspect the first local file header's general-purpose bit flag (offset 6, bit 0 = encrypted).
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        if ($fs.Length -lt 30) { return $false }
+        $hdr = New-Object byte[] 30
+        $read = $fs.Read($hdr, 0, 30)
+        if ($read -lt 30) { return $false }
+        # Local file header signature: 0x50 0x4B 0x03 0x04
+        if ($hdr[0] -eq 0x50 -and $hdr[1] -eq 0x4B -and $hdr[2] -eq 0x03 -and $hdr[3] -eq 0x04) {
+            return (($hdr[6] -band 0x01) -ne 0)
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+function Find-SevenZipExe {
+    $onPath = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    foreach ($candidate in @(
+        "$env:ProgramFiles\7-Zip\7z.exe",
+        "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+    )) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
+}
+
 function Get-RemoteContentLength {
     param([Parameter(Mandatory = $true)][string]$Url)
     try {
-        $headers = & curl.exe -sIL --connect-timeout 15 --max-time 30 $Url 2>$null
+        $headers = Invoke-NativeQuiet { & curl.exe -sIL --connect-timeout 15 --max-time 30 $Url }
         if ($LASTEXITCODE -eq 0 -and $headers) {
             $matchesCL = @($headers | Where-Object { $_ -match '(?i)^content-length:\s*(\d+)\s*$' })
             if ($matchesCL.Count -gt 0) {
@@ -420,7 +480,7 @@ function Find-MsvcToolchain {
     )
     $vswhere = $vswherePaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($vswhere) {
-        $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        $installPath = (Invoke-NativeQuiet { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }) -join ''
         if ($installPath -and (Test-Path -LiteralPath $installPath)) {
             return $installPath.Trim()
         }
@@ -464,6 +524,49 @@ function Get-BuiltExePath {
     return (Join-Path $script:Config.InstallDir ("target\{0}\darner.exe" -f $script:Config.BuildProfile))
 }
 
+function Expand-EncryptedZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $leaf = Split-Path -Leaf $ZipPath
+    $sevenZip = Find-SevenZipExe
+    if (-not $sevenZip) {
+        Write-Info "Encrypted archive '$leaf' detected — installing 7-Zip via winget to extract it cleanly..."
+        $null = Install-WingetPackage -PackageId '7zip.7zip' -DisplayName '7-Zip'
+        $sevenZip = Find-SevenZipExe
+    }
+    if (-not $sevenZip) {
+        throw "Archive '$leaf' is password-protected and 7-Zip (7z.exe) is not installed. Install 7-Zip or extract '$leaf' manually into '$Destination'."
+    }
+
+    # Try password inferred from filename pattern like "early_xmas - thankyoucyberleek.zip" first.
+    $autoPasswords = New-Object System.Collections.Generic.List[string]
+    if ($leaf -match '\s-\s([^\.]+)\.zip$') {
+        $candidate = $Matches[1].Trim()
+        if ($candidate) { $autoPasswords.Add($candidate) | Out-Null }
+    }
+
+    foreach ($pw in $autoPasswords) {
+        Write-Info "Extracting password-protected $leaf -> $Destination (using 7-Zip)..."
+        $null = Invoke-NativeMerged { & $sevenZip x -y "-p$pw" "-o$Destination" $ZipPath }
+        if ($LASTEXITCODE -eq 0) { return }
+    }
+
+    if ($NonInteractive) {
+        throw "Archive '$leaf' is password-protected and automatic password extraction failed in -NonInteractive mode."
+    }
+
+    for ($try = 1; $try -le 3; $try++) {
+        $pw = Read-Host "  Enter password for $leaf (attempt $try/3)"
+        if ([string]::IsNullOrWhiteSpace($pw)) { continue }
+        $null = Invoke-NativeMerged { & $sevenZip x -y "-p$pw" "-o$Destination" $ZipPath }
+        if ($LASTEXITCODE -eq 0) { return }
+        Write-Warn "Wrong password or extraction error for $leaf (7z exit code $LASTEXITCODE)."
+    }
+    throw "Failed to extract password-protected archive '$leaf' after 3 attempts."
+}
+
 function Expand-ZipFast {
     param(
         [Parameter(Mandatory = $true)][string]$ZipPath,
@@ -474,11 +577,49 @@ function Expand-ZipFast {
         throw ("Archive '{0}' ({1:N1} GB) is incomplete or truncated. Run option [2] or [5] and paste its URL to resume the download before extracting." -f (Split-Path -Leaf $ZipPath), $szGb)
     }
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+
+    if (Test-ZipIsEncrypted -Path $ZipPath) {
+        Expand-EncryptedZip -ZipPath $ZipPath -Destination $Destination
+        return
+    }
+
     if (Test-CommandExists 'tar.exe') {
-        Write-Info "Extracting $(Split-Path -Leaf $ZipPath) -> $Destination (using tar.exe)..."
+        $leaf = Split-Path -Leaf $ZipPath
+        $zipBytes = (Get-Item -LiteralPath $ZipPath).Length
+        $zipGb = $zipBytes / 1GB
+        Write-Info ("Extracting {0} ({1:N1} GB) -> {2} (using tar.exe)..." -f $leaf, $zipGb, $Destination)
+
+        # For large archives (>= 1 GB), run tar.exe asynchronously and print a live GB/elapsed progress line
+        # using O(1) drive free-space delta so it never looks frozen.
+        if ($zipGb -ge 1.0) {
+            $driveRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Destination))
+            $startFree = try { (New-Object System.IO.DriveInfo($driveRoot)).AvailableFreeSpace } catch { [int64]-1 }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $argLine = ('-xf "{0}" -C "{1}"' -f $ZipPath, $Destination)
+            $proc = Start-Process -FilePath 'tar.exe' -ArgumentList $argLine -NoNewWindow -PassThru
+            while (-not $proc.HasExited) {
+                Start-Sleep -Seconds 3
+                $elapsed = $sw.Elapsed
+                $timeStr = '{0:00}m {1:02}s' -f [int][Math]::Floor($elapsed.TotalMinutes), $elapsed.Seconds
+                if ($startFree -gt 0) {
+                    $nowFree = try { (New-Object System.IO.DriveInfo($driveRoot)).AvailableFreeSpace } catch { $startFree }
+                    $writtenBytes = [Math]::Max([int64]0, $startFree - $nowFree)
+                    $writtenGb = $writtenBytes / 1GB
+                    $pct = [Math]::Min(99, [int](($writtenBytes / [Math]::Max(1.0, [double]$zipBytes)) * 100.0))
+                    Write-Host ("`r  [..] Extracting {0}: ~{1:N1} / {2:N1} GB ({3}%) - {4} elapsed   " -f $leaf, $writtenGb, $zipGb, $pct, $timeStr) -NoNewline -ForegroundColor Gray
+                } else {
+                    Write-Host ("`r  [..] Extracting {0} - {1} elapsed...   " -f $leaf, $timeStr) -NoNewline -ForegroundColor Gray
+                }
+            }
+            $sw.Stop()
+            Write-Host ''
+            if ($proc.ExitCode -eq 0) { return }
+            throw ("tar.exe failed extracting '{0}' (exit code {1}). Check free disk space or re-run option [5] to verify/resume the download." -f $leaf, $proc.ExitCode)
+        }
+
         & tar.exe -xf $ZipPath -C $Destination
         if ($LASTEXITCODE -eq 0) { return }
-        throw ("tar.exe failed extracting '{0}' (exit code {1}). Check free disk space or re-run option [5] to verify/resume the download." -f (Split-Path -Leaf $ZipPath), $LASTEXITCODE)
+        throw ("tar.exe failed extracting '{0}' (exit code {1}). Check free disk space or re-run option [5] to verify/resume the download." -f $leaf, $LASTEXITCODE)
     }
     Write-Info "Extracting $(Split-Path -Leaf $ZipPath) -> $Destination (using Expand-Archive)..."
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $Destination -Force
@@ -487,18 +628,49 @@ function Expand-ZipFast {
 function Unwrap-SingleSubfolder {
     param([Parameter(Mandatory = $true)][string]$Folder)
     if (-not (Test-Path -LiteralPath $Folder)) { return }
-    $entries = @(Get-ChildItem -LiteralPath $Folder -Force -ErrorAction SilentlyContinue)
-    if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) {
-        $inner = $entries[0].FullName
-        $hasGameMarker = (Test-Path -LiteralPath (Join-Path $inner 'game_scarlett_master.exe')) -or
-                         (Test-Path -LiteralPath (Join-Path $inner 'data\ttdb\graphics\ttdb_graphics.ttpf')) -or
-                         (Test-Path -LiteralPath (Join-Path $inner 'common.rpf'))
-        if ($hasGameMarker) {
-            Write-Info "Flattening nested folder $($entries[0].Name)\ into $Folder ..."
-            Get-ChildItem -LiteralPath $inner -Force | ForEach-Object {
-                Move-Item -LiteralPath $_.FullName -Destination $Folder -Force
+    # Already flat if any primary game marker is at the root.
+    if ((Test-Path -LiteralPath (Join-Path $Folder 'data\ttdb\graphics\ttdb_graphics.ttpf')) -or
+        (Test-Path -LiteralPath (Join-Path $Folder 'game_scarlett_master.exe'))) {
+        return
+    }
+
+    # Search child folders (up to 2 levels deep) for the actual game root, even if extra files exist alongside it.
+    $candidateDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($d1 in @(Get-ChildItem -LiteralPath $Folder -Directory -Force -ErrorAction SilentlyContinue)) {
+        $candidateDirs.Add($d1.FullName) | Out-Null
+        foreach ($d2 in @(Get-ChildItem -LiteralPath $d1.FullName -Directory -Force -ErrorAction SilentlyContinue)) {
+            $candidateDirs.Add($d2.FullName) | Out-Null
+        }
+    }
+
+    $nestedRoot = $null
+    foreach ($dir in $candidateDirs) {
+        if ((Test-Path -LiteralPath (Join-Path $dir 'data\ttdb\graphics\ttdb_graphics.ttpf')) -or
+            (Test-Path -LiteralPath (Join-Path $dir 'game_scarlett_master.exe')) -or
+            (Test-Path -LiteralPath (Join-Path $dir 'common.rpf'))) {
+            $nestedRoot = $dir
+            break
+        }
+    }
+
+    if ($nestedRoot) {
+        $rel = $nestedRoot.Substring($Folder.Length).TrimStart('\')
+        Write-Info "Flattening nested game folder $rel\ into $Folder ..."
+        Get-ChildItem -LiteralPath $nestedRoot -Force | ForEach-Object {
+            $destItem = Join-Path $Folder $_.Name
+            if (Test-Path -LiteralPath $destItem) {
+                Remove-Item -LiteralPath $destItem -Recurse -Force -ErrorAction SilentlyContinue
             }
-            Remove-Item -LiteralPath $inner -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $_.FullName -Destination $Folder -Force
+        }
+        # Clean up empty parent dirs left behind inside $Folder.
+        $cur = $nestedRoot
+        while ($cur -and ($cur.TrimEnd('\') -ne $Folder.TrimEnd('\'))) {
+            $remaining = @(Get-ChildItem -LiteralPath $cur -Force -ErrorAction SilentlyContinue)
+            if ($remaining.Count -eq 0) {
+                Remove-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            }
+            $cur = Split-Path -Parent $cur
         }
     }
 }
@@ -702,7 +874,7 @@ function Get-InstalledNvidiaDriverVersion {
     # Prefer nvidia-smi because it reports the exact GeForce version (e.g. 621.24).
     if (Test-CommandExists 'nvidia-smi') {
         try {
-            $smiOut = (& nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>$null | Select-Object -First 1)
+            $smiOut = (Invoke-NativeQuiet { & nvidia-smi --query-gpu=driver_version --format=csv,noheader } | Select-Object -First 1)
             if ($smiOut -and ($smiOut.Trim() -match '^\d+\.\d+')) {
                 return $smiOut.Trim()
             }
@@ -1082,6 +1254,7 @@ function Invoke-InstallPrerequisites {
         if (-not $dxc)  { Write-Info 'Windows SDK dxc.exe not found.' }
 
         $vsOverride = '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+        Write-Info 'Installing Visual Studio 2022 C++ Build Tools + Windows SDK (~2-3 GB download, 5-12 min with no progress bar — please wait)...'
         $installed = Install-WingetPackage -PackageId 'Microsoft.VisualStudio.2022.BuildTools' -OverrideArgs $vsOverride -DisplayName 'Visual Studio 2022 C++ Build Tools'
         if (-not $installed) {
             if ($PSCmdlet.ShouldProcess('vs_BuildTools.exe', 'Download and install Visual Studio 2022 C++ Build Tools + Windows SDK')) {
@@ -1139,7 +1312,7 @@ function Invoke-InstallPrerequisites {
 function Get-LatestReleaseTag {
     param([Parameter(Mandatory = $true)][string]$RepoUrl)
     try {
-        $lines = & git ls-remote --tags --refs $RepoUrl 'v*' 2>$null
+        $lines = Invoke-NativeQuiet { & git ls-remote --tags --refs $RepoUrl 'v*' }
         if ($LASTEXITCODE -ne 0 -or -not $lines) { return $null }
         $tags = @()
         foreach ($line in $lines) {
@@ -1180,7 +1353,7 @@ function Invoke-SyncRepository {
             if (-not [string]::IsNullOrWhiteSpace($dirty)) {
                 Write-Info 'Working tree has local changes; skipping git update.'
             } elseif ($targetTag) {
-                $beforeSha = (& git -C $repoDir rev-parse HEAD 2>$null) -join ''
+                $beforeSha = (Invoke-NativeQuiet { & git -C $repoDir rev-parse HEAD }) -join ''
                 Write-Info "Fetching tags from $repoUrl ..."
                 & git -C $repoDir fetch --tags --force origin
                 if ($LASTEXITCODE -ne 0) {
@@ -1190,7 +1363,7 @@ function Invoke-SyncRepository {
                     if ($LASTEXITCODE -ne 0) {
                         Write-Warn "git checkout $targetTag failed; keeping current checkout."
                     } else {
-                        $afterSha = (& git -C $repoDir rev-parse HEAD 2>$null) -join ''
+                        $afterSha = (Invoke-NativeQuiet { & git -C $repoDir rev-parse HEAD }) -join ''
                         $changed = ($beforeSha -ne $afterSha)
                         if ($changed) {
                             Write-Ok "Updated Darner source to release $targetTag"
@@ -1201,7 +1374,7 @@ function Invoke-SyncRepository {
                 }
             } else {
                 if (-not [string]::IsNullOrWhiteSpace($branch)) {
-                    & git -C $repoDir checkout $branch 2>$null
+                    $null = Invoke-NativeQuiet { & git -C $repoDir checkout $branch }
                 }
                 Write-Info 'Pulling latest Darner changes...'
                 & git -C $repoDir pull --ff-only
@@ -1239,8 +1412,11 @@ function Invoke-SyncRepository {
     if (-not $SkipPrereqs -and (Test-CommandExists 'rustup') -and (Test-Path -LiteralPath (Join-Path $repoDir 'rust-toolchain.toml'))) {
         if ($PSCmdlet.ShouldProcess($repoDir, 'Ensure pinned Rust toolchain is installed')) {
             Push-Location $repoDir
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
             try {
-                $activeVer = (& rustc --version 2>$null) -join ''
+                Write-Info 'Ensuring pinned Rust toolchain from rust-toolchain.toml is installed...'
+                $activeVer = (& rustc --version) -join ''
                 if ($LASTEXITCODE -eq 0 -and $activeVer) {
                     Write-Ok "Repo Rust toolchain active: $activeVer"
                 } else {
@@ -1248,6 +1424,7 @@ function Invoke-SyncRepository {
                     & rustup toolchain install stable --profile minimal --component rustfmt clippy
                 }
             } finally {
+                $ErrorActionPreference = $prevEap
                 Pop-Location
             }
         }
@@ -1374,7 +1551,7 @@ function Invoke-ProvisionRuntime {
         Write-Info 'Skipping NVIDIA shader heap setup (-SkipNvProfile).'
     } elseif ($script:HasNvidia -and $runnerExe) {
         if ($PSCmdlet.ShouldProcess('NVIDIA driver profile', 'Check and set shader heap to 2048 MiB (darner.exe nv-profile --mb 2048)')) {
-            $nvOut = (& $runnerExe nv-profile 2>&1) -join "`n"
+            $nvOut = (Invoke-NativeMerged { & $runnerExe nv-profile }) -join "`n"
             if ($nvOut -match '2048|3072|4096') {
                 Write-Ok 'NVIDIA shader heap is already >= 2048 MiB.'
             } else {
@@ -1403,8 +1580,9 @@ function Invoke-ProvisionRuntime {
 # ===========================================================================
 
 function Install-DarnerPathShim {
+    param([switch]$Quiet)
     if ($SkipPathInstall) {
-        Write-Info 'PATH shim installation skipped (-SkipPathInstall).'
+        if (-not $Quiet) { Write-Info 'PATH shim installation skipped (-SkipPathInstall).' }
         return
     }
     $managedPs1 = Join-Path $ManagerDir 'setup-darner.ps1'
@@ -1447,9 +1625,13 @@ exit /b %ERRORLEVEL%
             $newUserPath = if ($existingParts.Count -gt 0) { ($existingParts -join ';') + ';' + $ManagerDir } else { $ManagerDir }
             [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
             Refresh-SessionPath
-            Write-Ok "Added $ManagerDir to User PATH. You can now run 'darner', 'darner play', 'darner update', or 'darner compile' from any terminal."
+            if (-not $Quiet) {
+                Write-Ok "Added $ManagerDir to User PATH. You can now run 'darner', 'darner play', 'darner update', or 'darner compile' from any terminal."
+            }
         } else {
-            Write-Ok "User PATH already contains $ManagerDir ('darner' command ready)."
+            if (-not $Quiet) {
+                Write-Ok "User PATH already contains $ManagerDir ('darner' command ready)."
+            }
         }
 
         # Create a Desktop shortcut for easy double-clicking.
@@ -1467,10 +1649,14 @@ exit /b %ERRORLEVEL%
                     $sc.IconLocation = $icoPath
                 }
                 $sc.Save()
-                Write-Ok "Created Desktop shortcut: $lnkPath"
+                if (-not $Quiet) {
+                    Write-Ok "Created Desktop shortcut: $lnkPath"
+                }
             }
         } catch {
-            Write-Info "Could not create Desktop shortcut (non-fatal): $($_.Exception.Message)"
+            if (-not $Quiet) {
+                Write-Info "Could not create Desktop shortcut (non-fatal): $($_.Exception.Message)"
+            }
         }
     }
 }
@@ -1690,10 +1876,78 @@ function Invoke-PlayPath {
     }
 }
 
+function Invoke-PreloadPath {
+    Write-Banner 'Preload Darner Shaders'
+
+    $builtExe = Get-BuiltExePath
+    if (-not (Test-Path -LiteralPath $builtExe)) {
+        if ($WhatIfPreference) {
+            Write-Info "WhatIf: would run $builtExe preload"
+            return
+        }
+        throw "Built darner.exe not found at $builtExe. Run 'darner install' or 'darner compile' first."
+    }
+
+    $gameDir = $script:Config.GameDir
+    if ([string]::IsNullOrWhiteSpace($gameDir)) {
+        $defaultGameDir = Join-Path $DownloadsDir 'GTA6.Xbox.v1.0.2.1-CYBERLEEK'
+        if (Test-Path -LiteralPath $defaultGameDir) {
+            $gameDir = $defaultGameDir
+            $script:Config.GameDir = $gameDir
+            Save-ManagerConfig -Config $script:Config
+        }
+    }
+
+    $check = Test-GameFolder -Path $gameDir
+    if (-not $check.Valid) {
+        throw "Game folder invalid: $($check.Reason). Run 'darner install' first."
+    }
+
+    $pipeDir = Join-Path $env:LOCALAPPDATA 'darner\cache-next\pipelines'
+    $drawnFile = Join-Path $pipeDir 'drawn-pipelines.txt'
+    $hasDrawn = Test-Path -LiteralPath $drawnFile
+
+    $modeFlag = if ($hasDrawn) { '--used' } else { '--all' }
+    if (-not $NonInteractive -and -not $WhatIfPreference) {
+        if ($hasDrawn) {
+            Write-Ok "Found drawn-pipelines.txt in $pipeDir"
+            Write-Host '  [1] Fast preload (--used, ~2-5 min — recommended)' -ForegroundColor Green
+            Write-Host '  [2] Full preload (--all, ~30-90 min — compiles every pipeline)' -ForegroundColor Yellow
+            $pick = (Read-Host 'Choose preload mode [1-2, default 1]').Trim()
+            if ($pick -eq '2') { $modeFlag = '--all' } else { $modeFlag = '--used' }
+        } else {
+            Write-Warn "No drawn-pipelines.txt found in $pipeDir yet."
+            Write-Info 'Running --all compiles every shader (~30-90 min). You can also drop a drawn-pipelines.txt into that folder for a ~2 min --used preload.'
+            $confirm = (Read-Host 'Continue with full --all preload? [y/N]').Trim()
+            if ($confirm -notmatch '^[yY]') {
+                Write-Info 'Preload cancelled.'
+                return
+            }
+            $modeFlag = '--all'
+        }
+    }
+
+    $argsList = @('preload', $modeFlag, $check.Exe)
+    if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
+        $argsList += $ExtraArgs
+    }
+
+    Write-Info ("Running: {0} {1}" -f $builtExe, ($argsList -join ' '))
+    if ($PSCmdlet.ShouldProcess($builtExe, "Preload shaders ($($argsList -join ' '))")) {
+        & $builtExe @argsList
+        if ($LASTEXITCODE -eq 0) {
+            Write-Ok 'Shader preload complete.'
+        } else {
+            Write-Warn "darner.exe preload exited with code $LASTEXITCODE."
+        }
+    }
+}
+
 function Show-Help {
     Write-Banner "Darner Manager v$ScriptVersion - Commands"
     Write-Host '  darner             Interactive menu (default when double-clicking Darner.cmd)'
     Write-Host '  darner play        Launch Darner against your game folder'
+    Write-Host '  darner preload     Precompile shaders ahead of time (--used or --all)'
     Write-Host '  darner install     Full new-PC setup (extract & delete zips, NVIDIA driver, prereqs, latest release build, PATH)'
     Write-Host '  darner update      Pull latest tagged release of Darner + check NVIDIA driver + rebuild'
     Write-Host '  darner compile     Rebuild Darner from source and verify runtime files'
@@ -1720,10 +1974,11 @@ function Show-InteractiveMenu {
         Write-Host '  [4] Compile / Rebuild from Source' -ForegroundColor White
         Write-Host '  [5] Download Game Archives (Resumable)' -ForegroundColor White
         Write-Host '  [6] Check / Update NVIDIA Driver' -ForegroundColor White
+        Write-Host '  [7] Preload Shaders (Faster First Load)' -ForegroundColor White
         Write-Host '  [Q] Quit' -ForegroundColor Gray
         Write-Host ''
 
-        $choice = (Read-Host 'Choose an option [1-6, Q]').Trim().ToUpperInvariant()
+        $choice = (Read-Host 'Choose an option [1-7, Q]').Trim().ToUpperInvariant()
         try {
             switch ($choice) {
                 '1' { Invoke-PlayPath }
@@ -1735,8 +1990,9 @@ function Show-InteractiveMenu {
                     Write-Banner 'NVIDIA Driver Check'
                     Invoke-NvidiaDriverCheck
                 }
+                '7' { Invoke-PreloadPath }
                 'Q' { return }
-                default { Write-Warn "Unknown option '$choice'. Enter 1-6 or Q." }
+                default { Write-Warn "Unknown option '$choice'. Enter 1-7 or Q." }
             }
         } catch {
             Write-Host ''
@@ -1758,6 +2014,14 @@ try {
         Invoke-RelaunchSelf
     }
 
+    # Ensure Desktop shortcut & PATH shim exist right away so users can relaunch easily even if setup is interrupted.
+    if (-not $SkipPathInstall -and -not $WhatIfPreference) {
+        $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Darner.lnk'
+        if (-not (Test-Path -LiteralPath $desktopLnk)) {
+            Install-DarnerPathShim -Quiet
+        }
+    }
+
     switch ($Action) {
         'menu' {
             if ($NonInteractive) {
@@ -1770,6 +2034,7 @@ try {
         'compile'  { Invoke-CompilePath -Standalone }
         'update'   { Invoke-UpdatePath }
         'play'     { Invoke-PlayPath }
+        'preload'  { Invoke-PreloadPath }
         'download' { Invoke-DownloadGameArchives -Standalone }
         'driver'   {
             Write-Banner 'NVIDIA Driver Check'
