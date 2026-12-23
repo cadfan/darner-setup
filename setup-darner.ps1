@@ -83,7 +83,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.6'
+$ScriptVersion = '1.2.7'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 $XSEmuReleaseApi = 'https://api.github.com/repos/zortos293/XSEmu/releases/latest'
 
@@ -2112,7 +2112,7 @@ function Invoke-MigrateDarnerSavesToXSEmu {
 
     $darnerSaves = Find-DarnerSavesDir
     $darnerIndex = Get-SaveContainerIndex -RootDir $darnerSaves
-    $runnerDirs = Get-InstalledXSEmuRunnerDirs
+    $runnerDirs = @(Get-InstalledXSEmuRunnerDirs)
 
     if ($darnerIndex.Count -gt 0) {
         Write-Ok ("Darner saves ({0} slot(s)): {1}" -f $darnerIndex.Count, $darnerSaves)
