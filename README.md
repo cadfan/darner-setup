@@ -50,9 +50,13 @@ A menu will pop up like this:
   [4] Compile / Rebuild from Source
   [5] Download Game Archives (Resumable)
   [6] Check / Update NVIDIA Driver
+  [7] Preload Shaders (Faster First Load)
+  [8] Install / Update XSEmu Launcher (+ Desktop Shortcut & Save Backup)
+  [9] Launch XSEmu Launcher
+  [M] Sync Saves Two-Way: Darner <-> XSEmu Runners (VODKA)
   [Q] Quit
 
-Choose an option [1-6, Q]:
+Choose an option [1-9, M, Q]:
 ```
 
 1. Type **`2`** and press **Enter**.
@@ -89,6 +93,18 @@ Whenever you want to play:
 - **Plain grey screen after the intro logos?** That's normal — press **Enter** on your keyboard (or **Start / A** on a controller).
 - **Want to change graphics or controller settings?** Press **`F1`** while in-game.
 - **Have download links instead of already-downloaded `.zip` files?** Pick **`[5] Download Game Archives`** from the menu, paste the links, and it will download them into `Downloads` (and resume automatically if interrupted).
+
+---
+
+## Optional: XSEmu Launcher (VODKA & Other Runners)
+
+Want to try other runners like **VODKA** (great for single-player FPS on 8 GB NVIDIA cards) alongside Darner?
+
+1. Double-click **Darner** on your Desktop and press **`8`** to install **XSEmu Launcher**.
+   - It downloads the official Windows release, puts an **XSEmu Launcher** shortcut on your Desktop, and automatically backs up your Darner saves.
+2. Double-click **XSEmu Launcher** on your Desktop (or press **`9`** in the Darner menu).
+3. Add your unpacked game folder, open **Runners**, and install **VODKA**.
+4. Hit **Play** — XSEmu automatically brings your Darner saves over (and you can also press **`M`** in the Darner menu at any time for a **two-way save sync** between Darner and your XSEmu runners, with a full diff summary, one confirmation prompt, and automatic backups).
 
 ---
 

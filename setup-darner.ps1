@@ -15,10 +15,13 @@
       -Action compile  : Rebuild Darner from source (release or diag) and verify runtime files.
       -Action update   : Pull latest tagged release of Darner, check NVIDIA driver, and rebuild.
       -Action play     : Launch Darner against the unpacked game folder.
-      -Action preload  : Precompile shaders ahead of time (--used or --all).
-      -Action download : Download game archives to ~/Downloads (resumable, with progress bar).
-      -Action driver   : Check and update the NVIDIA GeForce Game Ready Driver.
-      -Action menu     : Interactive menu (default when double-clicked or called with no action).
+      -Action preload       : Precompile shaders ahead of time (--used or --all).
+      -Action download      : Download game archives to ~/Downloads (resumable, with progress bar).
+      -Action driver        : Check and update the NVIDIA GeForce Game Ready Driver.
+      -Action xsemu-install : Install/update XSEmu Launcher + Desktop shortcut + Darner save backup/sync.
+      -Action xsemu         : Launch XSEmu Launcher.
+      -Action migrate-saves : Two-way save sync between Darner and installed XSEmu runners (checks newer/changed files, one confirm + backups).
+      -Action menu          : Interactive menu (default when double-clicked or called with no action).
 
     This manager script automatically checks GitHub for newer versions on every run.
 
@@ -33,10 +36,11 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'preload', 'download', 'driver', 'help')]
+    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'preload', 'download', 'driver', 'xsemu-install', 'xsemu', 'migrate-saves', 'help')]
     [string]$Action = 'menu',
 
     [string]$InstallDir = '',
+    [string]$XSEmuDir = '',
     [string]$GameDir = '',
     [string]$DownloadsDir = (Join-Path $HOME 'Downloads'),
     [string]$GameZipUrl = '',
@@ -79,8 +83,9 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.4'
+$ScriptVersion = '1.2.5'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
+$XSEmuReleaseApi = 'https://api.github.com/repos/zortos293/XSEmu/releases/latest'
 
 $ManagerDir = Join-Path $env:LOCALAPPDATA 'DarnerManager'
 $ConfigPath = Join-Path $ManagerDir 'config.json'
@@ -113,6 +118,7 @@ $script:IsLaptopGpu = $false
 function Load-ManagerConfig {
     $cfg = @{
         InstallDir     = (Join-Path $HOME 'Darner')
+        XSEmuDir       = (Join-Path $env:LOCALAPPDATA 'XSEmuLauncher')
         GameDir        = ''
         BuildProfile   = 'release'
         LocalDarnerExe = ''
@@ -150,6 +156,7 @@ function Save-ManagerConfig {
 # Resolve effective settings (CLI params override saved config, which overrides defaults).
 $script:Config = Load-ManagerConfig
 if (-not [string]::IsNullOrWhiteSpace($InstallDir))     { $script:Config.InstallDir = $InstallDir }
+if (-not [string]::IsNullOrWhiteSpace($XSEmuDir))       { $script:Config.XSEmuDir = $XSEmuDir }
 if (-not [string]::IsNullOrWhiteSpace($GameDir))        { $script:Config.GameDir = $GameDir }
 if (-not [string]::IsNullOrWhiteSpace($BuildProfile))   { $script:Config.BuildProfile = $BuildProfile }
 if (-not [string]::IsNullOrWhiteSpace($LocalDarnerExe)) { $script:Config.LocalDarnerExe = $LocalDarnerExe }
@@ -1927,7 +1934,27 @@ function Invoke-PreloadPath {
         }
     }
 
-    $argsList = @('preload', $modeFlag, $check.Exe)
+    $argsList = @('preload', $modeFlag)
+    # Cap parallel preload workers on <= 20 GB RAM systems so shader compilation doesn't thrash the pagefile.
+    $hasCustomJobs = $false
+    if ($ExtraArgs) {
+        foreach ($ea in $ExtraArgs) {
+            if ($ea -match '^--jobs(=|$)|^-j') { $hasCustomJobs = $true; break }
+        }
+    }
+    if (-not $hasCustomJobs) {
+        try {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+            if ($cs -and $cs.TotalPhysicalMemory) {
+                $ramGb = [math]::Round($cs.TotalPhysicalMemory / 1GB)
+                if ($ramGb -le 20) {
+                    Write-Info "Detected $ramGb GB RAM - capping preload workers to --jobs 4 to avoid pagefile thrashing."
+                    $argsList += @('--jobs', '4')
+                }
+            }
+        } catch { }
+    }
+    $argsList += $check.Exe
     if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
         $argsList += $ExtraArgs
     }
@@ -1943,16 +1970,485 @@ function Invoke-PreloadPath {
     }
 }
 
+# ===========================================================================
+# XSEmu Launcher: Install, Desktop Shortcut, Save Migration, and Launch
+# ===========================================================================
+
+function Find-XSEmuExe {
+    $base = $script:Config.XSEmuDir
+    if ([string]::IsNullOrWhiteSpace($base) -or -not (Test-Path -LiteralPath $base)) {
+        return $null
+    }
+    $candidates = @(
+        (Join-Path $base 'bin\XSEmuLauncher.exe'),
+        (Join-Path $base 'XSEmuLauncher\bin\XSEmuLauncher.exe'),
+        (Join-Path $base 'XSEmuLauncher.exe')
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) { return $c }
+    }
+    $found = Get-ChildItem -LiteralPath $base -Filter 'XSEmuLauncher.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.FullName }
+    return $null
+}
+
+function New-XSEmuDesktopShortcut {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [switch]$Quiet
+    )
+    if ($SkipPathInstall) {
+        if (-not $Quiet) { Write-Info 'Desktop shortcut skipped (-SkipPathInstall).' }
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess($ExePath, 'Create XSEmu Launcher Desktop shortcut')) {
+        return
+    }
+    try {
+        $desktopDir = [Environment]::GetFolderPath('Desktop')
+        if ($desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
+            $lnkPath = Join-Path $desktopDir 'XSEmu Launcher.lnk'
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($lnkPath)
+            $sc.TargetPath = $ExePath
+            $sc.WorkingDirectory = (Split-Path -Parent $ExePath)
+            $sc.Description = 'XSEmu Launcher (Manage runners such as VODKA & Darner)'
+            $sc.IconLocation = "$ExePath,0"
+            $sc.Save()
+            if (-not $Quiet) {
+                Write-Ok "Created Desktop shortcut: $lnkPath"
+            }
+        }
+    } catch {
+        if (-not $Quiet) {
+            Write-Warn "Could not create XSEmu Desktop shortcut (non-fatal): $($_.Exception.Message)"
+        }
+    }
+}
+
+function Find-DarnerSavesDir {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'darner\data\7952987A\saves'),
+        (Join-Path $env:LOCALAPPDATA 'darner\data-nvidia\7952987A\saves')
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) {
+            $files = @(Get-ChildItem -LiteralPath $c -Recurse -File -ErrorAction SilentlyContinue)
+            if ($files.Count -gt 0) { return $c }
+        }
+    }
+    return $candidates[0]
+}
+
+function Get-SaveContainerIndex {
+    param([string]$RootDir)
+    $map = @{}
+    if ([string]::IsNullOrWhiteSpace($RootDir) -or -not (Test-Path -LiteralPath $RootDir)) {
+        return $map
+    }
+    $rootNorm = $RootDir.TrimEnd('\') + '\'
+    # Each save container lives at <XUID>\<SCID>\<ContainerName~Hash>\v<N>\(manifest, 0, 1, ...)
+    $manifests = @(Get-ChildItem -LiteralPath $RootDir -Filter 'manifest' -Recurse -File -ErrorAction SilentlyContinue)
+    foreach ($mf in $manifests) {
+        $genDir = $mf.Directory
+        if (-not $genDir -or $genDir.Name -notmatch '^v(\d+)$') { continue }
+        $genNum = [int]$Matches[1]
+        $containerDir = $genDir.Parent
+        if (-not $containerDir) { continue }
+        if (-not $containerDir.FullName.StartsWith($rootNorm, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+
+        $relContainer = $containerDir.FullName.Substring($rootNorm.Length)
+        $key = $relContainer.ToLowerInvariant()
+        if ($map.ContainsKey($key) -and $map[$key].GenNum -ge $genNum) { continue }
+
+        $genFiles = @(Get-ChildItem -LiteralPath $genDir.FullName -File -ErrorAction SilentlyContinue | Sort-Object Name)
+        $newestUtc = $mf.LastWriteTimeUtc
+        $hashParts = New-Object System.Collections.Generic.List[string]
+        foreach ($gf in $genFiles) {
+            if ($gf.LastWriteTimeUtc -gt $newestUtc) { $newestUtc = $gf.LastWriteTimeUtc }
+            $h = ''
+            try {
+                $h = (Get-FileHash -LiteralPath $gf.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+            } catch {
+                $h = "len:$($gf.Length)|ticks:$($gf.LastWriteTimeUtc.Ticks)"
+            }
+            $hashParts.Add("$($gf.Name.ToLowerInvariant())=$h")
+        }
+
+        $displaySlot = ($containerDir.Name -split '~')[0]
+        $map[$key] = @{
+            RelContainer     = $relContainer
+            SlotName         = $displaySlot
+            ContainerPath    = $containerDir.FullName
+            GenDirName       = $genDir.Name
+            GenNum           = $genNum
+            FileCount        = $genFiles.Count
+            LastWriteTimeUtc = $newestUtc
+            ContentSig       = ($hashParts -join ';')
+        }
+    }
+    return $map
+}
+
+function Get-InstalledXSEmuRunnerDirs {
+    $runnersRoot = Join-Path $env:LOCALAPPDATA 'XSEmu\runners'
+    if (-not (Test-Path -LiteralPath $runnersRoot)) {
+        return @()
+    }
+    return @(Get-ChildItem -LiteralPath $runnersRoot -Directory -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -notlike '_*') -and (
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'runner.json')) -or
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'adopted.json')) -or
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'data'))
+        )
+    })
+}
+
+function Invoke-MigrateDarnerSavesToXSEmu {
+    param([switch]$Standalone)
+    if ($Standalone) {
+        Write-Banner 'Two-Way Save Sync: Darner <-> XSEmu Runners'
+    }
+
+    $darnerSaves = Find-DarnerSavesDir
+    $darnerIndex = Get-SaveContainerIndex -RootDir $darnerSaves
+    $runnerDirs = Get-InstalledXSEmuRunnerDirs
+
+    if ($darnerIndex.Count -gt 0) {
+        Write-Ok ("Darner saves ({0} slot(s)): {1}" -f $darnerIndex.Count, $darnerSaves)
+    } else {
+        Write-Info "No Darner save slots found yet at: $darnerSaves"
+    }
+
+    # In non-standalone mode (called during [8] Install XSEmu), always take a safety backup of Darner saves first.
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    if (-not $Standalone -and $darnerIndex.Count -gt 0) {
+        $backupRoot = Join-Path $env:LOCALAPPDATA "darner\backups\saves-before-xsemu-$stamp"
+        if ($PSCmdlet.ShouldProcess($backupRoot, "Back up Darner saves from $darnerSaves")) {
+            New-Item -ItemType Directory -Force -Path $backupRoot | Out-Null
+            Copy-Item -Path (Join-Path $darnerSaves '*') -Destination $backupRoot -Recurse -Force
+            Write-Ok ("Backed up {0} Darner save slot(s) to: {1}" -f $darnerIndex.Count, $backupRoot)
+        }
+    }
+
+    if ($runnerDirs.Count -eq 0) {
+        Write-Info 'No XSEmu runners installed yet under %LOCALAPPDATA%\XSEmu\runners.'
+        Write-Info 'Once you install VODKA (or another runner) in XSEmu Launcher, XSEmu auto-detects %LOCALAPPDATA%\darner\data on Play, or you can re-run [M] for two-way sync.'
+        return
+    }
+
+    # Build a complete, container-level two-way sync plan across Darner <-> every installed XSEmu runner.
+    $plannedOps = New-Object System.Collections.Generic.List[object]
+    $summaryLines = New-Object System.Collections.Generic.List[string]
+    $darnerIncoming = @{}
+
+    foreach ($rDir in $runnerDirs) {
+        $runnerSaves = Join-Path $rDir.FullName 'data\7952987A\saves'
+        $runnerIndex = Get-SaveContainerIndex -RootDir $runnerSaves
+        $allKeys = @{}
+        foreach ($k in $darnerIndex.Keys) { $allKeys[$k] = $true }
+        foreach ($k in $runnerIndex.Keys) { $allKeys[$k] = $true }
+
+        $toRunnerNew = 0
+        $toRunnerOverwrite = 0
+        $toDarnerNew = 0
+        $toDarnerOverwrite = 0
+        $newestToRunner = $null
+        $newestToDarner = $null
+        $toRunnerSlots = New-Object System.Collections.Generic.List[string]
+        $toDarnerSlots = New-Object System.Collections.Generic.List[string]
+
+        foreach ($k in $allKeys.Keys) {
+            $inD = $darnerIndex.ContainsKey($k)
+            $inR = $runnerIndex.ContainsKey($k)
+
+            if ($inD -and -not $inR) {
+                $dc = $darnerIndex[$k]
+                $plannedOps.Add(@{
+                    Direction       = "Darner -> $($rDir.Name)"
+                    RunnerName      = $rDir.Name
+                    SourceSide      = 'darner'
+                    DestSide        = $rDir.Name
+                    SourceContainer = $dc.ContainerPath
+                    DestContainer   = (Join-Path $runnerSaves $dc.RelContainer)
+                    DestRoot        = $runnerSaves
+                    SlotName        = $dc.SlotName
+                    Reason          = 'new'
+                    IsOverwrite     = $false
+                    SrcTimeUtc      = $dc.LastWriteTimeUtc
+                })
+                $toRunnerNew++
+                $toRunnerSlots.Add($dc.SlotName)
+                if ($null -eq $newestToRunner -or $dc.LastWriteTimeUtc -gt $newestToRunner) { $newestToRunner = $dc.LastWriteTimeUtc }
+            } elseif ($inR -and -not $inD) {
+                if (-not $Standalone) { continue }
+                $rc = $runnerIndex[$k]
+                $take = $true
+                if ($darnerIncoming.ContainsKey($k) -and $darnerIncoming[$k].SrcTimeUtc -ge $rc.LastWriteTimeUtc) {
+                    $take = $false
+                }
+                if ($take) {
+                    $darnerIncoming[$k] = @{
+                        Direction       = "$($rDir.Name) -> Darner"
+                        RunnerName      = $rDir.Name
+                        SourceSide      = $rDir.Name
+                        DestSide        = 'darner'
+                        SourceContainer = $rc.ContainerPath
+                        DestContainer   = (Join-Path $darnerSaves $rc.RelContainer)
+                        DestRoot        = $darnerSaves
+                        SlotName        = $rc.SlotName
+                        Reason          = 'new'
+                        IsOverwrite     = $false
+                        SrcTimeUtc      = $rc.LastWriteTimeUtc
+                    }
+                    $toDarnerNew++
+                    $toDarnerSlots.Add($rc.SlotName)
+                    if ($null -eq $newestToDarner -or $rc.LastWriteTimeUtc -gt $newestToDarner) { $newestToDarner = $rc.LastWriteTimeUtc }
+                }
+            } else {
+                $dc = $darnerIndex[$k]
+                $rc = $runnerIndex[$k]
+                if ($dc.ContentSig -eq $rc.ContentSig) { continue }
+                if (-not $Standalone) { continue }
+
+                if ($dc.LastWriteTimeUtc -ge $rc.LastWriteTimeUtc) {
+                    $plannedOps.Add(@{
+                        Direction       = "Darner -> $($rDir.Name)"
+                        RunnerName      = $rDir.Name
+                        SourceSide      = 'darner'
+                        DestSide        = $rDir.Name
+                        SourceContainer = $dc.ContainerPath
+                        DestContainer   = (Join-Path $runnerSaves $dc.RelContainer)
+                        DestRoot        = $runnerSaves
+                        SlotName        = $dc.SlotName
+                        Reason          = if ($dc.LastWriteTimeUtc -gt $rc.LastWriteTimeUtc) { 'newer' } else { 'differs' }
+                        IsOverwrite     = $true
+                        SrcTimeUtc      = $dc.LastWriteTimeUtc
+                    })
+                    $toRunnerOverwrite++
+                    $toRunnerSlots.Add($dc.SlotName)
+                    if ($null -eq $newestToRunner -or $dc.LastWriteTimeUtc -gt $newestToRunner) { $newestToRunner = $dc.LastWriteTimeUtc }
+                } else {
+                    $take = $true
+                    if ($darnerIncoming.ContainsKey($k) -and $darnerIncoming[$k].SrcTimeUtc -ge $rc.LastWriteTimeUtc) {
+                        $take = $false
+                    }
+                    if ($take) {
+                        $darnerIncoming[$k] = @{
+                            Direction       = "$($rDir.Name) -> Darner"
+                            RunnerName      = $rDir.Name
+                            SourceSide      = $rDir.Name
+                            DestSide        = 'darner'
+                            SourceContainer = $rc.ContainerPath
+                            DestContainer   = (Join-Path $darnerSaves $rc.RelContainer)
+                            DestRoot        = $darnerSaves
+                            SlotName        = $rc.SlotName
+                            Reason          = 'newer'
+                            IsOverwrite     = $true
+                            SrcTimeUtc      = $rc.LastWriteTimeUtc
+                        }
+                        $toDarnerOverwrite++
+                        $toDarnerSlots.Add($rc.SlotName)
+                        if ($null -eq $newestToDarner -or $rc.LastWriteTimeUtc -gt $newestToDarner) { $newestToDarner = $rc.LastWriteTimeUtc }
+                    }
+                }
+            }
+        }
+
+        if (($toRunnerNew + $toRunnerOverwrite) -gt 0) {
+            $ts = $newestToRunner.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+            $slotPreview = ($toRunnerSlots | Sort-Object -Unique) -join ', '
+            $summaryLines.Add(("  Darner -> XSEmu '{0}': {1} new, {2} overwrite(s) [{3}] (newest: {4})" -f $rDir.Name, $toRunnerNew, $toRunnerOverwrite, $slotPreview, $ts))
+        }
+        if (($toDarnerNew + $toDarnerOverwrite) -gt 0) {
+            $ts = $newestToDarner.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+            $slotPreview = ($toDarnerSlots | Sort-Object -Unique) -join ', '
+            $summaryLines.Add(("  XSEmu '{0}' -> Darner: {1} new, {2} overwrite(s) [{3}] (newest: {4})" -f $rDir.Name, $toDarnerNew, $toDarnerOverwrite, $slotPreview, $ts))
+        }
+    }
+
+    foreach ($k in $darnerIncoming.Keys) {
+        $plannedOps.Add($darnerIncoming[$k])
+    }
+
+    if ($plannedOps.Count -eq 0) {
+        Write-Ok 'All save slots between Darner and installed XSEmu runners are already in sync (0 differences).'
+        Write-Info 'XSEmu Launcher also auto-detects %LOCALAPPDATA%\darner\data and syncs saves on Play.'
+        return
+    }
+
+    Write-Host ''
+    Write-Host 'Planned two-way save sync (whole save slots, real folders only, never settings.ini or junctions):' -ForegroundColor Cyan
+    foreach ($line in $summaryLines) {
+        Write-Host $line -ForegroundColor White
+    }
+    Write-Host ("  Total save slots to sync: {0} ({1} overwrite(s))" -f $plannedOps.Count, (@($plannedOps | Where-Object { $_.IsOverwrite }).Count)) -ForegroundColor Yellow
+    Write-Host ''
+
+    if ($Standalone -and -not $NonInteractive -and -not $WhatIfPreference) {
+        $ans = (Read-Host 'Apply all save sync changes above? (Automatic backups will be created first) [y/N]').Trim()
+        if ($ans -notmatch '^[yY]') {
+            Write-Info 'Save sync cancelled. No files were changed.'
+            return
+        }
+    }
+
+    # Back up every destination folder that currently has files before writing anything.
+    $backedUp = @{}
+    foreach ($op in $plannedOps) {
+        $destRoot = $op.DestRoot
+        if (-not $backedUp.ContainsKey($destRoot)) {
+            $backedUp[$destRoot] = $true
+            if (Test-Path -LiteralPath $destRoot) {
+                $existing = @(Get-ChildItem -LiteralPath $destRoot -Recurse -File -ErrorAction SilentlyContinue)
+                if ($existing.Count -gt 0) {
+                    $bakDir = Join-Path $env:LOCALAPPDATA ("darner\backups\sync-{0}\{1}" -f $stamp, $op.DestSide)
+                    if ($PSCmdlet.ShouldProcess($bakDir, "Back up $($existing.Count) existing '$($op.DestSide)' save files")) {
+                        New-Item -ItemType Directory -Force -Path $bakDir | Out-Null
+                        Copy-Item -Path (Join-Path $destRoot '*') -Destination $bakDir -Recurse -Force
+                        Write-Ok ("Backed up '{0}' ({1} files) -> {2}" -f $op.DestSide, $existing.Count, $bakDir)
+                    }
+                }
+            }
+        }
+    }
+
+    # Execute all planned container replacements cleanly in one batch.
+    $syncedCount = 0
+    foreach ($op in $plannedOps) {
+        if ($PSCmdlet.ShouldProcess($op.DestContainer, "Sync slot '$($op.SlotName)' [$($op.Direction)] ($($op.Reason))")) {
+            if (Test-Path -LiteralPath $op.DestContainer) {
+                Remove-Item -LiteralPath $op.DestContainer -Recurse -Force
+            }
+            New-Item -ItemType Directory -Force -Path $op.DestContainer | Out-Null
+            Copy-Item -Path (Join-Path $op.SourceContainer '*') -Destination $op.DestContainer -Recurse -Force
+            $syncedCount++
+        }
+    }
+
+    if (-not $WhatIfPreference) {
+        Write-Ok ("Two-way save sync complete: synced {0} save slot(s)." -f $syncedCount)
+    }
+    Write-Info 'XSEmu Launcher also auto-detects %LOCALAPPDATA%\darner\data and syncs your newest saves on Play (Settings -> Saves -> Bring saves over at Play).'
+}
+
+function Invoke-InstallXSEmuPath {
+    Write-Banner 'Install / Update XSEmu Launcher'
+    Reset-Steps -Total 4
+
+    # Do not overwrite while XSEmuLauncher is running.
+    $running = @(Get-Process -Name 'XSEmuLauncher' -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        throw 'XSEmuLauncher.exe is currently running. Please close XSEmu Launcher first and try again.'
+    }
+
+    Write-Step 'Checking latest official XSEmu Launcher release on GitHub'
+    $headers = @{ 'User-Agent' = "darner-setup/$ScriptVersion" }
+    $release = Invoke-RestMethod -Uri $XSEmuReleaseApi -Headers $headers -UseBasicParsing
+    $tag = [string]$release.tag_name
+    $asset = $release.assets | Where-Object { $_.name -eq 'XSEmuLauncher-windows.zip' } | Select-Object -First 1
+    if (-not $asset) {
+        throw "Could not find XSEmuLauncher-windows.zip in latest release ($tag) from $XSEmuReleaseApi."
+    }
+    $assetUrl = [string]$asset.browser_download_url
+    $sizeMb = [math]::Round(([double]$asset.size) / 1MB, 1)
+    Write-Ok "Latest release: XSEmu Launcher $tag ($sizeMb MB prebuilt Windows package)"
+
+    Write-Step "Downloading XSEmu Launcher $tag"
+    $destDir = $script:Config.XSEmuDir
+    $zipPath = Join-Path $script:TempDir 'XSEmuLauncher-windows.zip'
+    if ($PSCmdlet.ShouldProcess($destDir, "Download and install XSEmu Launcher $tag from $assetUrl")) {
+        New-Item -ItemType Directory -Force -Path $script:TempDir | Out-Null
+        Invoke-DownloadFile -Url $assetUrl -Destination $zipPath -Resumable
+
+        Write-Step "Extracting XSEmu Launcher to $destDir"
+        $stageDir = Join-Path $script:TempDir 'xsemu-stage'
+        if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+        Expand-ZipFast -ZipPath $zipPath -DestinationDir $stageDir
+        Unwrap-SingleSubfolder -Dir $stageDir
+
+        New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+        Copy-ExtractedTree -SourceDir $stageDir -DestinationDir $destDir
+
+        $xsemuExe = Find-XSEmuExe
+        if (-not $xsemuExe) {
+            throw "XSEmuLauncher.exe was not found under $destDir after extraction."
+        }
+        Write-Ok "Installed XSEmu Launcher: $xsemuExe"
+
+        Write-Step 'Creating Desktop shortcut and backing up Darner saves'
+        New-XSEmuDesktopShortcut -ExePath $xsemuExe
+        Invoke-MigrateDarnerSavesToXSEmu
+    } else {
+        Write-Step "Extracting XSEmu Launcher to $destDir (WhatIf)"
+        Write-Step 'Creating Desktop shortcut and backing up Darner saves (WhatIf)'
+        Invoke-MigrateDarnerSavesToXSEmu
+    }
+
+    Write-Host ''
+    Write-Ok "XSEmu Launcher $tag is ready!"
+    Write-Host '  Next steps inside XSEmu Launcher:' -ForegroundColor Cyan
+    if (-not [string]::IsNullOrWhiteSpace($script:Config.GameDir)) {
+        Write-Host ("    1. Add your game folder: {0}" -f $script:Config.GameDir) -ForegroundColor White
+    } else {
+        Write-Host '    1. Add your unpacked game folder (containing game_scarlett_master.exe).' -ForegroundColor White
+    }
+    Write-Host '    2. Open Runners -> install VODKA (recommended for single-player FPS on RTX 5060 8 GB).' -ForegroundColor White
+    Write-Host '    3. Hit Play — XSEmu automatically brings your Darner saves over (and backs them up first).' -ForegroundColor White
+    Write-Host '    4. You can also run [M] in this menu any time to back up or copy saves manually.' -ForegroundColor White
+}
+
+function Invoke-LaunchXSEmuPath {
+    Write-Banner 'Launch XSEmu Launcher'
+
+    $xsemuExe = Find-XSEmuExe
+    if (-not $xsemuExe) {
+        if ($WhatIfPreference) {
+            Write-Info "WhatIf: XSEmu Launcher not installed yet at $($script:Config.XSEmuDir); would install or launch it."
+            return
+        }
+        if (-not $NonInteractive) {
+            Write-Warn "XSEmu Launcher is not installed yet ($($script:Config.XSEmuDir))."
+            $ans = (Read-Host 'Install XSEmu Launcher now? [Y/n]').Trim()
+            if ($ans -eq '' -or $ans -match '^[yY]') {
+                Invoke-InstallXSEmuPath
+                $xsemuExe = Find-XSEmuExe
+            }
+        }
+        if (-not $xsemuExe) {
+            throw "XSEmu Launcher not found at $($script:Config.XSEmuDir). Run option [8] or 'darner xsemu-install' first."
+        }
+    }
+
+    # Ensure Desktop shortcut exists when launching.
+    $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'XSEmu Launcher.lnk'
+    if (-not (Test-Path -LiteralPath $desktopLnk) -and -not $WhatIfPreference) {
+        New-XSEmuDesktopShortcut -ExePath $xsemuExe -Quiet
+    }
+
+    Write-Ok "Launching: $xsemuExe"
+    if ($PSCmdlet.ShouldProcess($xsemuExe, 'Launch XSEmu Launcher')) {
+        Start-Process -FilePath $xsemuExe -WorkingDirectory (Split-Path -Parent $xsemuExe)
+        Write-Ok 'XSEmu Launcher started.'
+    }
+}
+
 function Show-Help {
     Write-Banner "Darner Manager v$ScriptVersion - Commands"
-    Write-Host '  darner             Interactive menu (default when double-clicking Darner.cmd)'
-    Write-Host '  darner play        Launch Darner against your game folder'
-    Write-Host '  darner preload     Precompile shaders ahead of time (--used or --all)'
-    Write-Host '  darner install     Full new-PC setup (extract & delete zips, NVIDIA driver, prereqs, latest release build, PATH)'
-    Write-Host '  darner update      Pull latest tagged release of Darner + check NVIDIA driver + rebuild'
-    Write-Host '  darner compile     Rebuild Darner from source and verify runtime files'
-    Write-Host '  darner download    Download game archive URLs into ~/Downloads (resumable)'
-    Write-Host '  darner driver      Check and update NVIDIA GeForce Game Ready Driver'
+    Write-Host '  darner                Interactive menu (default when double-clicking Darner.cmd)'
+    Write-Host '  darner play           Launch Darner against your game folder'
+    Write-Host '  darner preload        Precompile shaders ahead of time (--used or --all)'
+    Write-Host '  darner install        Full new-PC setup (extract & delete zips, NVIDIA driver, prereqs, latest release build, PATH)'
+    Write-Host '  darner update         Pull latest tagged release of Darner + check NVIDIA driver + rebuild'
+    Write-Host '  darner compile        Rebuild Darner from source and verify runtime files'
+    Write-Host '  darner download       Download game archive URLs into ~/Downloads (resumable)'
+    Write-Host '  darner driver         Check and update NVIDIA GeForce Game Ready Driver'
+    Write-Host '  darner xsemu-install  Install/update XSEmu Launcher + Desktop shortcut + back up/migrate Darner saves'
+    Write-Host '  darner xsemu          Launch XSEmu Launcher'
+    Write-Host '  darner migrate-saves  Two-way save sync between Darner and installed XSEmu runners (checks newer/changed files)'
     Write-Host ''
     Write-Host '  Optional flags: -BuildProfile diag | -KeepZips | -RunTests | -SkipDriverCheck | -WhatIf'
     Write-Host ''
@@ -1963,10 +2459,13 @@ function Show-InteractiveMenu {
         $builtExe = Get-BuiltExePath
         $isBuilt = Test-Path -LiteralPath $builtExe
         $gameCheck = Test-GameFolder -Path $script:Config.GameDir
+        $xsemuExe = Find-XSEmuExe
+        $hasXSEmu = ($null -ne $xsemuExe)
 
         Write-Banner "Darner Manager v$ScriptVersion"
         Write-Host ("  Darner binary : {0}" -f $(if ($isBuilt) { $builtExe } else { 'Not built yet (pick [2] Install)' })) -ForegroundColor $(if ($isBuilt) { 'Green' } else { 'Yellow' })
         Write-Host ("  Game folder   : {0}" -f $(if ($gameCheck.Valid) { $script:Config.GameDir } else { 'Not ready yet (pick [2] Install)' })) -ForegroundColor $(if ($gameCheck.Valid) { 'Green' } else { 'Yellow' })
+        Write-Host ("  XSEmu Launcher: {0}" -f $(if ($hasXSEmu) { $xsemuExe } else { 'Not installed yet (pick [8] Install XSEmu)' })) -ForegroundColor $(if ($hasXSEmu) { 'Green' } else { 'DarkGray' })
         Write-Host ''
         Write-Host '  [1] Play Darner' -ForegroundColor White
         Write-Host '  [2] Install / Full New-PC Setup' -ForegroundColor White
@@ -1975,10 +2474,13 @@ function Show-InteractiveMenu {
         Write-Host '  [5] Download Game Archives (Resumable)' -ForegroundColor White
         Write-Host '  [6] Check / Update NVIDIA Driver' -ForegroundColor White
         Write-Host '  [7] Preload Shaders (Faster First Load)' -ForegroundColor White
+        Write-Host '  [8] Install / Update XSEmu Launcher (+ Desktop Shortcut & Save Backup)' -ForegroundColor Cyan
+        Write-Host '  [9] Launch XSEmu Launcher' -ForegroundColor Cyan
+        Write-Host '  [M] Sync Saves Two-Way: Darner <-> XSEmu Runners (VODKA)' -ForegroundColor Cyan
         Write-Host '  [Q] Quit' -ForegroundColor Gray
         Write-Host ''
 
-        $choice = (Read-Host 'Choose an option [1-7, Q]').Trim().ToUpperInvariant()
+        $choice = (Read-Host 'Choose an option [1-9, M, Q]').Trim().ToUpperInvariant()
         try {
             switch ($choice) {
                 '1' { Invoke-PlayPath }
@@ -1991,8 +2493,11 @@ function Show-InteractiveMenu {
                     Invoke-NvidiaDriverCheck
                 }
                 '7' { Invoke-PreloadPath }
+                '8' { Invoke-InstallXSEmuPath }
+                '9' { Invoke-LaunchXSEmuPath }
+                'M' { Invoke-MigrateDarnerSavesToXSEmu -Standalone }
                 'Q' { return }
-                default { Write-Warn "Unknown option '$choice'. Enter 1-7 or Q." }
+                default { Write-Warn "Unknown option '$choice'. Enter 1-9, M, or Q." }
             }
         } catch {
             Write-Host ''
@@ -2040,6 +2545,9 @@ try {
             Write-Banner 'NVIDIA Driver Check'
             Invoke-NvidiaDriverCheck
         }
+        'xsemu-install' { Invoke-InstallXSEmuPath }
+        'xsemu'         { Invoke-LaunchXSEmuPath }
+        'migrate-saves' { Invoke-MigrateDarnerSavesToXSEmu -Standalone }
         'help'     { Show-Help }
     }
 
