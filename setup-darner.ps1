@@ -83,7 +83,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.5'
+$ScriptVersion = '1.2.6'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 $XSEmuReleaseApi = 'https://api.github.com/repos/zortos293/XSEmu/releases/latest'
 
@@ -2367,8 +2367,7 @@ function Invoke-InstallXSEmuPath {
             Remove-Item -LiteralPath $stageDir -Recurse -Force
         }
         New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-        Expand-ZipFast -ZipPath $zipPath -DestinationDir $stageDir
-        Unwrap-SingleSubfolder -Dir $stageDir
+        Expand-ZipFast -ZipPath $zipPath -Destination $stageDir
 
         New-Item -ItemType Directory -Force -Path $destDir | Out-Null
         Copy-ExtractedTree -SourceDir $stageDir -DestinationDir $destDir
