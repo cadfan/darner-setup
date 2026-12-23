@@ -54,9 +54,10 @@ A menu will pop up like this:
   [8] Install / Update XSEmu Launcher (+ Desktop Shortcut & Save Backup)
   [9] Launch XSEmu Launcher
   [M] Sync Saves Two-Way: Darner <-> XSEmu Runners (VODKA)
+  [T] Build & Install Menyoo DX12 (Trainer + Co-Op) for VODKA
   [Q] Quit
 
-Choose an option [1-9, M, Q]:
+Choose an option [1-9, M, T, Q]:
 ```
 
 1. Type **`2`** and press **Enter**.

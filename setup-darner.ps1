@@ -18,10 +18,11 @@
       -Action preload       : Precompile shaders ahead of time (--used or --all).
       -Action download      : Download game archives to ~/Downloads (resumable, with progress bar).
       -Action driver        : Check and update the NVIDIA GeForce Game Ready Driver.
-      -Action xsemu-install : Install/update XSEmu Launcher + Desktop shortcut + Darner save backup/sync.
-      -Action xsemu         : Launch XSEmu Launcher.
-      -Action migrate-saves : Two-way save sync between Darner and installed XSEmu runners (checks newer/changed files, one confirm + backups).
-      -Action menu          : Interactive menu (default when double-clicked or called with no action).
+      -Action xsemu-install  : Install/update XSEmu Launcher + Desktop shortcut + Darner save backup/sync.
+      -Action xsemu          : Launch XSEmu Launcher.
+      -Action migrate-saves  : Two-way save sync between Darner and installed XSEmu runners (checks newer/changed files, one confirm + backups).
+      -Action menyoo-install : Build Menyoo DX12 (Trainer + Co-Op) from source and install into XSEmu VODKA.
+      -Action menu           : Interactive menu (default when double-clicked or called with no action).
 
     This manager script automatically checks GitHub for newer versions on every run.
 
@@ -36,7 +37,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'preload', 'download', 'driver', 'xsemu-install', 'xsemu', 'migrate-saves', 'help')]
+    [ValidateSet('menu', 'install', 'compile', 'update', 'play', 'preload', 'download', 'driver', 'xsemu-install', 'xsemu', 'migrate-saves', 'menyoo-install', 'help')]
     [string]$Action = 'menu',
 
     [string]$InstallDir = '',
@@ -83,9 +84,10 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.7'
+$ScriptVersion = '1.2.8'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 $XSEmuReleaseApi = 'https://api.github.com/repos/zortos293/XSEmu/releases/latest'
+$MenyooRepoUrl = 'https://github.com/joeplenty/menyoo-dx12.git'
 
 $ManagerDir = Join-Path $env:LOCALAPPDATA 'DarnerManager'
 $ConfigPath = Join-Path $ManagerDir 'config.json'
@@ -2435,6 +2437,288 @@ function Invoke-LaunchXSEmuPath {
     }
 }
 
+function Find-XSEmuVodkaInstallDirs {
+    $found = New-Object System.Collections.Generic.List[string]
+    $runnersRoot = Join-Path $env:LOCALAPPDATA 'XSEmu\runners'
+    if (Test-Path -LiteralPath $runnersRoot) {
+        $vodkaRoots = @(Get-ChildItem -LiteralPath $runnersRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^vodka' })
+        foreach ($vr in $vodkaRoots) {
+            $exes = @(Get-ChildItem -LiteralPath $vr.FullName -Filter 'vodka.exe' -File -Recurse -ErrorAction SilentlyContinue)
+            foreach ($exe in $exes) {
+                $dir = Split-Path -Parent $exe.FullName
+                if (-not $found.Contains($dir)) {
+                    $found.Add($dir)
+                }
+            }
+        }
+    }
+    return $found.ToArray()
+}
+
+function Find-MenyooDataFiles {
+    param([string[]]$ExistingVodkaDirs = @())
+
+    $rvasPath = $null
+    $namesPath = $null
+    $stageDir = Join-Path $script:TempDir 'menyoo-data-extract'
+
+    # 1. Check Downloads and Desktop first (newest zip or loose JSONs take priority so updates work cleanly).
+    $searchDirs = @(
+        $DownloadsDir,
+        ([Environment]::GetFolderPath('Desktop'))
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_) }
+
+    foreach ($dir in $searchDirs) {
+        if (-not $rvasPath) {
+            $cand = Join-Path $dir 'rvas.json'
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $rvasPath = $cand }
+        }
+        if (-not $namesPath) {
+            $cand = Join-Path $dir 'names.json'
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $namesPath = $cand }
+        }
+    }
+
+    # 2. Check for a menyoo-data*.zip / menyoo-offsets*.zip / rvas*.zip in Downloads or Desktop.
+    if (-not $rvasPath -or -not $namesPath) {
+        $zips = @()
+        foreach ($dir in $searchDirs) {
+            $zips += @(Get-ChildItem -LiteralPath $dir -Filter '*.zip' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '(?i)^(menyoo[-_]?(data|offsets|rvas|json)|rvas)' })
+        }
+        $zips = @($zips | Sort-Object LastWriteTimeUtc -Descending)
+        foreach ($z in $zips) {
+            if ($rvasPath -and $namesPath) { break }
+            if ($WhatIfPreference) {
+                Write-Info ("WhatIf: would inspect '{0}' for rvas.json / names.json" -f $z.FullName)
+                if (-not $rvasPath) { $rvasPath = "$($z.FullName)\rvas.json" }
+                if (-not $namesPath) { $namesPath = "$($z.FullName)\names.json" }
+                break
+            }
+            try {
+                if (Test-Path -LiteralPath $stageDir) {
+                    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+                Expand-ZipFast -ZipPath $z.FullName -Destination $stageDir
+                if (-not $rvasPath) {
+                    $rFile = Get-ChildItem -LiteralPath $stageDir -Filter 'rvas.json' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($rFile) { $rvasPath = $rFile.FullName }
+                }
+                if (-not $namesPath) {
+                    $nFile = Get-ChildItem -LiteralPath $stageDir -Filter 'names.json' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($nFile) { $namesPath = $nFile.FullName }
+                }
+            } catch {
+                Write-Warn ("Could not inspect archive '{0}': {1}" -f $z.Name, $_.Exception.Message)
+            }
+        }
+    }
+
+    # 3. Fall back to existing menyooStuff\rvas.json / names.json in any installed VODKA folder.
+    foreach ($vDir in $ExistingVodkaDirs) {
+        if (-not $rvasPath) {
+            $cand = Join-Path $vDir 'menyooStuff\rvas.json'
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $rvasPath = $cand }
+        }
+        if (-not $namesPath) {
+            $cand = Join-Path $vDir 'menyooStuff\names.json'
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $namesPath = $cand }
+        }
+    }
+
+    return [PSCustomObject]@{
+        RvasPath  = $rvasPath
+        NamesPath = $namesPath
+    }
+}
+
+function Invoke-InstallMenyooPath {
+    Write-Banner 'Build & Install Menyoo DX12 (Trainer + Co-Op) for VODKA'
+    Reset-Steps -Total 5
+
+    # Ensure vodka.exe is not running before writing mods\MenyooDX12.dll.
+    $runningVodka = @(Get-Process -Name 'vodka' -ErrorAction SilentlyContinue)
+    if ($runningVodka.Count -gt 0) {
+        throw 'vodka.exe is currently running. Close GTA VI first (Alt+F4) and try again.'
+    }
+
+    Write-Step 'Locating XSEmu VODKA install & offset files (rvas.json / names.json)'
+    $vodkaDirs = @(Find-XSEmuVodkaInstallDirs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($vodkaDirs.Count -eq 0) {
+        if ($WhatIfPreference) {
+            Write-Warn 'WhatIf: No XSEmu VODKA runner found under %LOCALAPPDATA%\XSEmu\runners\vodka*.'
+            return
+        }
+        throw 'No XSEmu VODKA installation found under %LOCALAPPDATA%\XSEmu\runners. Open XSEmu Launcher -> Runners -> install VODKA first, then run [T] again.'
+    }
+    foreach ($vd in $vodkaDirs) {
+        Write-Ok "Found XSEmu VODKA: $vd"
+    }
+
+    $dataFiles = Find-MenyooDataFiles -ExistingVodkaDirs $vodkaDirs
+    if (-not $dataFiles.RvasPath) {
+        if ($WhatIfPreference) {
+            Write-Warn 'WhatIf: rvas.json not found in Downloads, Desktop, or existing menyooStuff.'
+            return
+        }
+        Write-Host ''
+        Write-Warn 'Could not find rvas.json (GTA VI memory offsets) in Downloads or Desktop.'
+        Write-Host '  How to fix (takes 10 seconds):' -ForegroundColor Cyan
+        Write-Host '    1. Download menyoo-data.zip (or rvas.json + names.json) from Discord into your Downloads folder.' -ForegroundColor White
+        Write-Host '    2. Press [T] in this menu again — no need to unzip it!' -ForegroundColor White
+        Write-Host ''
+        throw 'rvas.json is required before building Menyoo DX12 from source.'
+    }
+    Write-Ok "Using rvas.json  : $($dataFiles.RvasPath)"
+    if ($dataFiles.NamesPath) {
+        Write-Ok "Using names.json : $($dataFiles.NamesPath)"
+    } else {
+        Write-Warn 'names.json not found (menu will still work, but vehicle/weapon catalog names may be limited).'
+    }
+
+    Write-Step 'Checking Git and Rust build toolchain'
+    Refresh-SessionPath
+    if (-not (Test-CommandExists 'git')) {
+        throw 'Git is not installed. Run option [2] Install first.'
+    }
+    if (-not (Test-CommandExists 'cargo')) {
+        throw 'Rust (cargo) is not installed. Run option [2] Install first.'
+    }
+    $rustcVerLine = (& rustc --version 2>$null | Select-Object -First 1)
+    Write-Ok "Toolchain: $rustcVerLine"
+    if ($rustcVerLine -match 'rustc\s+(\d+)\.(\d+)') {
+        $rMaj = [int]$Matches[1]
+        $rMin = [int]$Matches[2]
+        if (($rMaj -lt 1) -or ($rMaj -eq 1 -and $rMin -lt 88)) {
+            Write-Info 'Menyoo DX12 requires Rust 1.88+; updating Rust stable toolchain...'
+            if ($PSCmdlet.ShouldProcess('rustup', 'Update Rust stable toolchain to >= 1.88')) {
+                & rustup update stable
+                if ($LASTEXITCODE -ne 0) { throw "rustup update stable failed with exit code $LASTEXITCODE." }
+            }
+        }
+    }
+
+    Write-Step 'Cloning / updating Menyoo DX12 source from GitHub'
+    $menyooSrcDir = Join-Path $env:LOCALAPPDATA 'darner\menyoo-dx12'
+    $menyooTag = 'main'
+    if ($PSCmdlet.ShouldProcess($menyooSrcDir, "Sync $MenyooRepoUrl")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $menyooSrcDir '.git'))) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $menyooSrcDir) | Out-Null
+            & git clone $MenyooRepoUrl $menyooSrcDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone $MenyooRepoUrl failed with exit code $LASTEXITCODE." }
+        }
+        Push-Location $menyooSrcDir
+        try {
+            & git fetch --tags --force origin
+            if ($LASTEXITCODE -ne 0) { throw "git fetch failed with exit code $LASTEXITCODE." }
+            $latestTag = (& git tag --sort=-v:refname 2>$null | Where-Object { $_ -match '^v\d+\.\d+' } | Select-Object -First 1)
+            if (-not [string]::IsNullOrWhiteSpace([string]$latestTag)) {
+                $menyooTag = ([string]$latestTag).Trim()
+                Write-Ok "Checking out latest Menyoo DX12 release tag: $menyooTag"
+                & git checkout --force $menyooTag
+                if ($LASTEXITCODE -ne 0) { throw "git checkout $menyooTag failed with exit code $LASTEXITCODE." }
+            } else {
+                Write-Info 'No release tags found; using origin/main.'
+                & git checkout --force origin/main
+                if ($LASTEXITCODE -ne 0) { throw "git checkout origin/main failed with exit code $LASTEXITCODE." }
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    Write-Step 'Compiling Menyoo DX12 locally (Trainer + Co-Op, mods\MenyooDX12.dll)'
+    $builtDll = Join-Path $menyooSrcDir 'target\release\dxgi.dll'
+    if ($PSCmdlet.ShouldProcess($builtDll, 'Compile menyoo-dx12-proxy (coop,proxy-asi) from source')) {
+        $prevRvas = $env:MENYOO_EMBED_RVAS_PATH
+        $prevNames = $env:MENYOO_EMBED_NAMES_PATH
+        Push-Location $menyooSrcDir
+        try {
+            $env:MENYOO_EMBED_RVAS_PATH = $dataFiles.RvasPath
+            if ($dataFiles.NamesPath) {
+                $env:MENYOO_EMBED_NAMES_PATH = $dataFiles.NamesPath
+            }
+            Write-Info 'Running cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-asi ...'
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-asi --lib -- -C link-arg=/DEBUG:NONE
+            $buildCode = $LASTEXITCODE
+            $sw.Stop()
+            if ($buildCode -ne 0) {
+                throw "Menyoo DX12 build failed with exit code $buildCode."
+            }
+            if (-not (Test-Path -LiteralPath $builtDll -PathType Leaf)) {
+                throw "Build succeeded but $builtDll was not found."
+            }
+            $dllItem = Get-Item -LiteralPath $builtDll
+            Write-Ok ("Built MenyooDX12.dll ({0:N1} MB) in {1}s" -f ($dllItem.Length / 1MB), [int]$sw.Elapsed.TotalSeconds)
+        } finally {
+            if ($null -eq $prevRvas) { Remove-Item Env:MENYOO_EMBED_RVAS_PATH -ErrorAction SilentlyContinue } else { $env:MENYOO_EMBED_RVAS_PATH = $prevRvas }
+            if ($null -eq $prevNames) { Remove-Item Env:MENYOO_EMBED_NAMES_PATH -ErrorAction SilentlyContinue } else { $env:MENYOO_EMBED_NAMES_PATH = $prevNames }
+            Pop-Location
+        }
+    }
+
+    Write-Step 'Installing MenyooDX12.dll and menyooStuff into XSEmu VODKA'
+    foreach ($vDir in $vodkaDirs) {
+        $modsDir = Join-Path $vDir 'mods'
+        $stuffDir = Join-Path $vDir 'menyooStuff'
+        $destDll = Join-Path $modsDir 'MenyooDX12.dll'
+
+        if ($PSCmdlet.ShouldProcess($vDir, "Install MenyooDX12.dll ($menyooTag) and menyooStuff")) {
+            New-Item -ItemType Directory -Force -Path $modsDir, $stuffDir | Out-Null
+            foreach ($sub in @('languages', 'scripts', 'Outfits', 'Vehicles', 'Loadouts', 'Spooner', 'Maps', 'plugins', 'Headers', 'Previews', 'Sounds', 'Fonts', 'Screenshots')) {
+                New-Item -ItemType Directory -Force -Path (Join-Path $stuffDir $sub) | Out-Null
+            }
+
+            Copy-Item -LiteralPath $builtDll -Destination $destDll -Force
+
+            $srcLangs = Join-Path $menyooSrcDir 'config\languages'
+            if (Test-Path -LiteralPath $srcLangs) {
+                Copy-Item -Path (Join-Path $srcLangs '*') -Destination (Join-Path $stuffDir 'languages') -Recurse -Force
+            }
+            $srcScripts = Join-Path $menyooSrcDir 'config\scripts'
+            if (Test-Path -LiteralPath $srcScripts) {
+                Copy-Item -Path (Join-Path $srcScripts '*') -Destination (Join-Path $stuffDir 'scripts') -Recurse -Force
+            }
+
+            $dstRvas = Join-Path $stuffDir 'rvas.json'
+            if ((Resolve-Path -LiteralPath $dataFiles.RvasPath).Path -ine $dstRvas) {
+                Copy-Item -LiteralPath $dataFiles.RvasPath -Destination $dstRvas -Force
+            }
+            if ($dataFiles.NamesPath) {
+                $dstNames = Join-Path $stuffDir 'names.json'
+                if ((Resolve-Path -LiteralPath $dataFiles.NamesPath).Path -ine $dstNames) {
+                    Copy-Item -LiteralPath $dataFiles.NamesPath -Destination $dstNames -Force
+                }
+            }
+
+            Set-Content -LiteralPath (Join-Path $stuffDir 'install_mode.txt') -Value 'both' -Encoding UTF8
+            Set-Content -LiteralPath (Join-Path $stuffDir 'version.txt') -Value $menyooTag -Encoding UTF8
+
+            # Seed menyooConfig.ini on fresh install with open_key = F4 (avoids clashing with VODKA's F7 first-person key).
+            $cfgFile = Join-Path $stuffDir 'menyooConfig.ini'
+            $exampleCfg = Join-Path $menyooSrcDir 'config\menyooConfig.example.ini'
+            if (-not (Test-Path -LiteralPath $cfgFile) -and (Test-Path -LiteralPath $exampleCfg)) {
+                $cfgText = Get-Content -LiteralPath $exampleCfg -Raw -Encoding UTF8
+                $cfgText = [regex]::Replace($cfgText, '(?m)^open_key\s*=.*$', 'open_key = F4')
+                Set-Content -LiteralPath $cfgFile -Value $cfgText -Encoding UTF8
+                Write-Ok 'Created menyooConfig.ini with open_key = F4 (so it does not clash with VODKA F7).'
+            }
+
+            Write-Ok "Installed Menyoo DX12 ($menyooTag) -> $destDll"
+        }
+    }
+
+    Write-Host ''
+    Write-Ok "Menyoo DX12 ($menyooTag) is built and installed for XSEmu VODKA!"
+    Write-Host '  In-game controls (launch VODKA via XSEmu as usual):' -ForegroundColor Cyan
+    Write-Host '    - Open / Close menu : F4  (or RB + D-Pad Down / R1 + D-Pad Down on controller)' -ForegroundColor White
+    Write-Host '    - Navigate          : Arrow keys / Numpad 8 2 4 6  (or D-Pad on controller)' -ForegroundColor White
+    Write-Host '    - Online Co-Op      : Inside Menyoo -> Online (works with Darner & Menyoo friends)' -ForegroundColor White
+}
+
 function Show-Help {
     Write-Banner "Darner Manager v$ScriptVersion - Commands"
     Write-Host '  darner                Interactive menu (default when double-clicking Darner.cmd)'
@@ -2448,6 +2732,7 @@ function Show-Help {
     Write-Host '  darner xsemu-install  Install/update XSEmu Launcher + Desktop shortcut + back up/migrate Darner saves'
     Write-Host '  darner xsemu          Launch XSEmu Launcher'
     Write-Host '  darner migrate-saves  Two-way save sync between Darner and installed XSEmu runners (checks newer/changed files)'
+    Write-Host '  darner menyoo-install Build Menyoo DX12 (Trainer + Co-Op) from source and install into XSEmu VODKA'
     Write-Host ''
     Write-Host '  Optional flags: -BuildProfile diag | -KeepZips | -RunTests | -SkipDriverCheck | -WhatIf'
     Write-Host ''
@@ -2476,10 +2761,11 @@ function Show-InteractiveMenu {
         Write-Host '  [8] Install / Update XSEmu Launcher (+ Desktop Shortcut & Save Backup)' -ForegroundColor Cyan
         Write-Host '  [9] Launch XSEmu Launcher' -ForegroundColor Cyan
         Write-Host '  [M] Sync Saves Two-Way: Darner <-> XSEmu Runners (VODKA)' -ForegroundColor Cyan
+        Write-Host '  [T] Build & Install Menyoo DX12 (Trainer + Co-Op) for VODKA' -ForegroundColor Cyan
         Write-Host '  [Q] Quit' -ForegroundColor Gray
         Write-Host ''
 
-        $choice = (Read-Host 'Choose an option [1-9, M, Q]').Trim().ToUpperInvariant()
+        $choice = (Read-Host 'Choose an option [1-9, M, T, Q]').Trim().ToUpperInvariant()
         try {
             switch ($choice) {
                 '1' { Invoke-PlayPath }
@@ -2495,8 +2781,9 @@ function Show-InteractiveMenu {
                 '8' { Invoke-InstallXSEmuPath }
                 '9' { Invoke-LaunchXSEmuPath }
                 'M' { Invoke-MigrateDarnerSavesToXSEmu -Standalone }
+                'T' { Invoke-InstallMenyooPath }
                 'Q' { return }
-                default { Write-Warn "Unknown option '$choice'. Enter 1-9, M, or Q." }
+                default { Write-Warn "Unknown option '$choice'. Enter 1-9, M, T, or Q." }
             }
         } catch {
             Write-Host ''
@@ -2544,10 +2831,11 @@ try {
             Write-Banner 'NVIDIA Driver Check'
             Invoke-NvidiaDriverCheck
         }
-        'xsemu-install' { Invoke-InstallXSEmuPath }
-        'xsemu'         { Invoke-LaunchXSEmuPath }
-        'migrate-saves' { Invoke-MigrateDarnerSavesToXSEmu -Standalone }
-        'help'     { Show-Help }
+        'xsemu-install'  { Invoke-InstallXSEmuPath }
+        'xsemu'          { Invoke-LaunchXSEmuPath }
+        'migrate-saves'  { Invoke-MigrateDarnerSavesToXSEmu -Standalone }
+        'menyoo-install' { Invoke-InstallMenyooPath }
+        'help'           { Show-Help }
     }
 
     if ($script:Warnings.Count -gt 0 -and $Action -ne 'menu') {
