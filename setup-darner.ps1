@@ -2116,6 +2116,24 @@ function Invoke-MigrateDarnerSavesToXSEmu {
     $darnerIndex = Get-SaveContainerIndex -RootDir $darnerSaves
     $runnerDirs = @(Get-InstalledXSEmuRunnerDirs)
 
+    # Build unified list of external save targets: all installed XSEmu runners + standalone VODKA (if present).
+    $syncTargets = New-Object System.Collections.Generic.List[object]
+    foreach ($rDir in $runnerDirs) {
+        $syncTargets.Add([PSCustomObject]@{
+            Name      = $rDir.Name
+            Label     = "XSEmu '$($rDir.Name)'"
+            SavesPath = (Join-Path $rDir.FullName 'data\7952987A\saves')
+        })
+    }
+    $standaloneVodkaRoot = Join-Path $env:APPDATA 'app.skuza.vodka'
+    if (Test-Path -LiteralPath $standaloneVodkaRoot) {
+        $syncTargets.Add([PSCustomObject]@{
+            Name      = 'vodka-standalone'
+            Label     = 'VODKA (standalone)'
+            SavesPath = (Join-Path $standaloneVodkaRoot 'data\7952987A\saves')
+        })
+    }
+
     if ($darnerIndex.Count -gt 0) {
         Write-Ok ("Darner saves ({0} slot(s)): {1}" -f $darnerIndex.Count, $darnerSaves)
     } else {
@@ -2133,19 +2151,36 @@ function Invoke-MigrateDarnerSavesToXSEmu {
         }
     }
 
-    if ($runnerDirs.Count -eq 0) {
-        Write-Info 'No XSEmu runners installed yet under %LOCALAPPDATA%\XSEmu\runners.'
+    if ($syncTargets.Count -eq 0) {
+        Write-Info 'No XSEmu runners or standalone VODKA installs found yet.'
         Write-Info 'Once you install VODKA (or another runner) in XSEmu Launcher, XSEmu auto-detects %LOCALAPPDATA%\darner\data on Play, or you can re-run [M] for two-way sync.'
         return
     }
 
-    # Build a complete, container-level two-way sync plan across Darner <-> every installed XSEmu runner.
+    # Resolve junction targets so we never try to sync a folder onto itself when leaf 'saves' junctions are active.
+    $resolveRealPath = {
+        param([string]$p)
+        if (-not (Test-Path -LiteralPath $p)) { return $p.TrimEnd('\').ToLowerInvariant() }
+        $it = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+        if ($it -and $it.LinkType -and $it.Target) {
+            $t = @($it.Target)[0]
+            if ($t) { return $t.TrimEnd('\').ToLowerInvariant() }
+        }
+        return $it.FullName.TrimEnd('\').ToLowerInvariant()
+    }
+    $darnerReal = & $resolveRealPath $darnerSaves
+
+    # Build a complete, container-level two-way sync plan across Darner <-> every installed XSEmu runner & standalone VODKA.
     $plannedOps = New-Object System.Collections.Generic.List[object]
     $summaryLines = New-Object System.Collections.Generic.List[string]
     $darnerIncoming = @{}
 
-    foreach ($rDir in $runnerDirs) {
-        $runnerSaves = Join-Path $rDir.FullName 'data\7952987A\saves'
+    foreach ($target in $syncTargets) {
+        $runnerSaves = $target.SavesPath
+        if ((& $resolveRealPath $runnerSaves) -eq $darnerReal) {
+            Write-Ok ("  {0} already shares the same saves folder via junction." -f $target.Label)
+            continue
+        }
         $runnerIndex = Get-SaveContainerIndex -RootDir $runnerSaves
         $allKeys = @{}
         foreach ($k in $darnerIndex.Keys) { $allKeys[$k] = $true }
@@ -2167,10 +2202,10 @@ function Invoke-MigrateDarnerSavesToXSEmu {
             if ($inD -and -not $inR) {
                 $dc = $darnerIndex[$k]
                 $plannedOps.Add(@{
-                    Direction       = "Darner -> $($rDir.Name)"
-                    RunnerName      = $rDir.Name
+                    Direction       = "Darner -> $($target.Name)"
+                    RunnerName      = $target.Name
                     SourceSide      = 'darner'
-                    DestSide        = $rDir.Name
+                    DestSide        = $target.Name
                     SourceContainer = $dc.ContainerPath
                     DestContainer   = (Join-Path $runnerSaves $dc.RelContainer)
                     DestRoot        = $runnerSaves
@@ -2191,9 +2226,9 @@ function Invoke-MigrateDarnerSavesToXSEmu {
                 }
                 if ($take) {
                     $darnerIncoming[$k] = @{
-                        Direction       = "$($rDir.Name) -> Darner"
-                        RunnerName      = $rDir.Name
-                        SourceSide      = $rDir.Name
+                        Direction       = "$($target.Name) -> Darner"
+                        RunnerName      = $target.Name
+                        SourceSide      = $target.Name
                         DestSide        = 'darner'
                         SourceContainer = $rc.ContainerPath
                         DestContainer   = (Join-Path $darnerSaves $rc.RelContainer)
@@ -2215,10 +2250,10 @@ function Invoke-MigrateDarnerSavesToXSEmu {
 
                 if ($dc.LastWriteTimeUtc -ge $rc.LastWriteTimeUtc) {
                     $plannedOps.Add(@{
-                        Direction       = "Darner -> $($rDir.Name)"
-                        RunnerName      = $rDir.Name
+                        Direction       = "Darner -> $($target.Name)"
+                        RunnerName      = $target.Name
                         SourceSide      = 'darner'
-                        DestSide        = $rDir.Name
+                        DestSide        = $target.Name
                         SourceContainer = $dc.ContainerPath
                         DestContainer   = (Join-Path $runnerSaves $dc.RelContainer)
                         DestRoot        = $runnerSaves
@@ -2237,9 +2272,9 @@ function Invoke-MigrateDarnerSavesToXSEmu {
                     }
                     if ($take) {
                         $darnerIncoming[$k] = @{
-                            Direction       = "$($rDir.Name) -> Darner"
-                            RunnerName      = $rDir.Name
-                            SourceSide      = $rDir.Name
+                            Direction       = "$($target.Name) -> Darner"
+                            RunnerName      = $target.Name
+                            SourceSide      = $target.Name
                             DestSide        = 'darner'
                             SourceContainer = $rc.ContainerPath
                             DestContainer   = (Join-Path $darnerSaves $rc.RelContainer)
@@ -2260,12 +2295,12 @@ function Invoke-MigrateDarnerSavesToXSEmu {
         if (($toRunnerNew + $toRunnerOverwrite) -gt 0) {
             $ts = $newestToRunner.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
             $slotPreview = ($toRunnerSlots | Sort-Object -Unique) -join ', '
-            $summaryLines.Add(("  Darner -> XSEmu '{0}': {1} new, {2} overwrite(s) [{3}] (newest: {4})" -f $rDir.Name, $toRunnerNew, $toRunnerOverwrite, $slotPreview, $ts))
+            $summaryLines.Add(("  Darner -> {0}: {1} new, {2} overwrite(s) [{3}] (newest: {4})" -f $target.Label, $toRunnerNew, $toRunnerOverwrite, $slotPreview, $ts))
         }
         if (($toDarnerNew + $toDarnerOverwrite) -gt 0) {
             $ts = $newestToDarner.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
             $slotPreview = ($toDarnerSlots | Sort-Object -Unique) -join ', '
-            $summaryLines.Add(("  XSEmu '{0}' -> Darner: {1} new, {2} overwrite(s) [{3}] (newest: {4})" -f $rDir.Name, $toDarnerNew, $toDarnerOverwrite, $slotPreview, $ts))
+            $summaryLines.Add(("  {0} -> Darner: {1} new, {2} overwrite(s) [{3}] (newest: {4})" -f $target.Label, $toDarnerNew, $toDarnerOverwrite, $slotPreview, $ts))
         }
     }
 
@@ -2697,14 +2732,23 @@ function Invoke-InstallMenyooPath {
             Set-Content -LiteralPath (Join-Path $stuffDir 'install_mode.txt') -Value 'both' -Encoding UTF8
             Set-Content -LiteralPath (Join-Path $stuffDir 'version.txt') -Value $menyooTag -Encoding UTF8
 
-            # Seed menyooConfig.ini on fresh install with open_key = F4 (avoids clashing with VODKA's F7 first-person key).
+            # Seed menyooConfig.ini on fresh install with open_key = 119 (F8) and fp_pad_toggle = true,
+            # and fix existing configs still bound to F7 (118) so Menyoo does not clash with VODKA's F7 first-person key.
             $cfgFile = Join-Path $stuffDir 'menyooConfig.ini'
             $exampleCfg = Join-Path $menyooSrcDir 'config\menyooConfig.example.ini'
             if (-not (Test-Path -LiteralPath $cfgFile) -and (Test-Path -LiteralPath $exampleCfg)) {
                 $cfgText = Get-Content -LiteralPath $exampleCfg -Raw -Encoding UTF8
-                $cfgText = [regex]::Replace($cfgText, '(?m)^open_key\s*=.*$', 'open_key = F4')
+                $cfgText = [regex]::Replace($cfgText, '(?m)^open_key\s*=.*$', 'open_key = 119')
+                $cfgText = [regex]::Replace($cfgText, '(?m)^fp_pad_toggle\s*=.*$', 'fp_pad_toggle = true')
                 Set-Content -LiteralPath $cfgFile -Value $cfgText -Encoding UTF8
-                Write-Ok 'Created menyooConfig.ini with open_key = F4 (so it does not clash with VODKA F7).'
+                Write-Ok 'Created menyooConfig.ini with open_key = F8 (119) and fp_pad_toggle = true (avoids VODKA F7 clash).'
+            } elseif (Test-Path -LiteralPath $cfgFile) {
+                $cfgText = Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8
+                if ($cfgText -match '(?mi)^open_key\s*=\s*(118|F7)\s*$') {
+                    $cfgText = [regex]::Replace($cfgText, '(?mi)^open_key\s*=\s*(118|F7)\s*$', 'open_key = 119')
+                    Set-Content -LiteralPath $cfgFile -Value $cfgText -Encoding UTF8 -NoNewline
+                    Write-Ok 'Updated existing menyooConfig.ini open_key from F7 (118) -> F8 (119) to avoid clashing with VODKA F7.'
+                }
             }
 
             Write-Ok "Installed Menyoo DX12 ($menyooTag) -> $destDll"
@@ -2714,9 +2758,11 @@ function Invoke-InstallMenyooPath {
     Write-Host ''
     Write-Ok "Menyoo DX12 ($menyooTag) is built and installed for XSEmu VODKA!"
     Write-Host '  In-game controls (launch VODKA via XSEmu as usual):' -ForegroundColor Cyan
-    Write-Host '    - Open / Close menu : F4  (or RB + D-Pad Down / R1 + D-Pad Down on controller)' -ForegroundColor White
+    Write-Host '    - Open / Close menu : F8  (or RB + D-Pad Down / R1 + D-Pad Down on controller)' -ForegroundColor White
+    Write-Host '    - First Person      : F7 (VODKA) or D-Pad Down + RS (controller Native FP)' -ForegroundColor White
     Write-Host '    - Navigate          : Arrow keys / Numpad 8 2 4 6  (or D-Pad on controller)' -ForegroundColor White
     Write-Host '    - Online Co-Op      : Inside Menyoo -> Online (works with Darner & Menyoo friends)' -ForegroundColor White
+    Write-Host '    - Note              : XSEmu''s Mods tab will still show 0 mods (normal; VODKA loads mods\MenyooDX12.dll directly).' -ForegroundColor DarkGray
 }
 
 function Show-Help {
