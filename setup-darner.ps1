@@ -84,7 +84,7 @@ $ErrorActionPreference = 'Stop'
 # ===========================================================================
 # Configuration & Constants
 # ===========================================================================
-$ScriptVersion = '1.2.8'
+$ScriptVersion = '1.2.9'
 $DefaultScriptRepo = 'https://raw.githubusercontent.com/cadfan/darner-setup/main'
 $XSEmuReleaseApi = 'https://api.github.com/repos/zortos293/XSEmu/releases/latest'
 $MenyooRepoUrl = 'https://github.com/joeplenty/menyoo-dx12.git'
